@@ -81,6 +81,9 @@ git clone git@github.com:lfantone/ai.git && cd ai
 ./scripts/install.mjs --harness github --project . --prefix oct- --skip tea-cli  # /oct-plan …, no Gitea skill
 
 ./scripts/install.mjs --harness github --project . --dry-run       # preview only
+
+For `gt`, use Gitea's official `gitea/cli` `skills/gt` skill: run `gt skill install`.
+`gt` officially supports Gitea 28+; it was additionally verified to work in a Gitea 1.21 setup.
 ```
 
 The installer **builds at install time** from the canonical catalog: per-harness
