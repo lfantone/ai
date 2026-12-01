@@ -5,6 +5,10 @@ description: Write or fix `tea` commands for Gitea (any remote not on github.com
 
 # tea CLI — reliable Gitea access
 
+Use this skill for the legacy `tea` CLI and Gitea 1.21. The CLI is archived. For `gt`, use
+the official `gitea/cli` `skills/gt` skill, installable with `gt skill install`; gt officially
+supports Gitea 28+, although it was also verified against Gitea 1.21 in this setup.
+
 Standard: raw REST API + `jq`. Pinned to **Gitea 1.21.11** (fields verified against its
 swagger); `tea` 0.16.
 
