@@ -606,7 +606,7 @@ test("command model pins: Claude keeps them, OpenCode maps them, command-skills 
 test("--prefix namespaces every command and every reference to one", () => {
   // Arrange — a bare `/plan`-style reference anywhere in the output means a missed rewrite
   const bareReference =
-    /(?<![\w./-])\/(investigate|plan|implement|verify|ship|review)(?![\w-]|\.md)/;
+    /(?<![\w./-])\/(investigate|plan|implement|verify|publish|inspect)(?![\w-]|\.md)/;
   const options = { args: ["--prefix", "oct-"] };
 
   // Act
@@ -619,7 +619,7 @@ test("--prefix namespaces every command and every reference to one", () => {
   );
   const reviewSkill = splitDoc(
     fs.readFileSync(
-      path.join(github, ".agents/skills/oct-review/SKILL.md"),
+      path.join(github, ".agents/skills/oct-inspect/SKILL.md"),
       "utf8",
     ),
   ).frontmatter;
@@ -627,10 +627,10 @@ test("--prefix namespaces every command and every reference to one", () => {
   // Assert
   assert.deepEqual(fs.readdirSync(path.join(claude, ".claude/commands")), [
     "oct-implement.md",
+    "oct-inspect.md",
     "oct-investigate.md",
     "oct-plan.md",
-    "oct-review.md",
-    "oct-ship.md",
+    "oct-publish.md",
     "oct-verify.md",
   ]);
   assert.deepEqual(
@@ -640,10 +640,10 @@ test("--prefix namespaces every command and every reference to one", () => {
     [],
     "every command reference must carry the prefix",
   );
-  assert.equal(reviewSkill.name, "oct-review");
+  assert.equal(reviewSkill.name, "oct-inspect");
   assert.match(
     fs.readFileSync(path.join(github, ".github/agents/mimir.agent.md"), "utf8"),
-    /Spawned by \/oct-review\./,
+    /Spawned by \/oct-inspect\./,
   );
 });
 
@@ -943,7 +943,7 @@ test("Claude global install honours CLAUDE_CONFIG_DIR", () => {
   const config = fs.mkdtempSync(path.join(os.tmpdir(), "ai-claude-config-"));
   const expected = [
     "agents/mewtwo.md",
-    "commands/review.md",
+    "commands/inspect.md",
     "skills/gh-cli/SKILL.md",
     "CLAUDE.md",
   ];
@@ -1198,11 +1198,11 @@ test("commands and the reviewer retain their explicit safety gates", () => {
       ],
     },
     {
-      file: "commands/ship.md",
+      file: "commands/publish.md",
       requirements: [
         {
-          name: "running /ship is the yes to commit, push, and open the PR",
-          pattern: /Running `\/ship` is the user's yes/,
+          name: "running /publish is the yes to commit, push, and open the PR",
+          pattern: /Running `\/publish` is the user's yes/,
         },
         {
           name: "the commit message is the only question",
@@ -1233,7 +1233,7 @@ test("commands and the reviewer retain their explicit safety gates", () => {
       ],
     },
     {
-      file: "commands/review.md",
+      file: "commands/inspect.md",
       requirements: [
         {
           name: "publishing waits for a reply",

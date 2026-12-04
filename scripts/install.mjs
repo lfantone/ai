@@ -174,6 +174,7 @@ const RETIRED = {
     ...["feedback-orchestrator", "implement-orchestrator", "plan-orchestrator"],
     ...["review-orchestrator", "verify-orchestrator"],
     ...["ticket", "pr-review", "pr-feedback"],
+    ...["ship", "review"], // renamed to publish and inspect: clashed with Claude Code's own
   ],
   skills: ["repo-learnings"],
 };

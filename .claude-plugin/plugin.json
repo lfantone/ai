@@ -1,7 +1,7 @@
 {
   "name": "ai",
   "version": "0.1.0",
-  "description": "Phase workflow: /investigate, /plan, /implement, /verify, /ship, /review, with Mewtwo (review), Ditto (browser QA), Machop (Haiku worker), and the gh-cli, tea-cli, bruno-cli, ticket-context skills.",
+  "description": "Phase workflow: /investigate, /plan, /implement, /verify, /publish, /inspect, with Mewtwo (review), Ditto (browser QA), Machop (Haiku worker), and the gh-cli, tea-cli, bruno-cli, ticket-context skills.",
   "author": {
     "name": "Luciano Fantone"
   },

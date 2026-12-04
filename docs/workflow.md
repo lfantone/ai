@@ -1,11 +1,11 @@
 # The workflow
 
-Five phases, one command each, plus `/ship`. Every phase reads its inputs from disk and writes
+Five phases, one command each, plus `/publish`. Every phase reads its inputs from disk and writes
 one artifact, so each can start in a fresh session: the cheapest context is the one you don't
 carry.
 
 ```text
-/investigate ──► /plan ──► /implement ──► /verify ──► /ship ──► /review
+/investigate ──► /plan ──► /implement ──► /verify ──► /publish ──► /inspect
                                ▲             │                     │
                                └─ failures ──┴── open findings ◄───┘
 ```
@@ -16,20 +16,20 @@ carry.
 | Plan        | `/plan [slug\|key]`             | Opus · high     | `plan.md`: decisions, design, work units, test plan, security surface                        | approve the plan                     |
 | Implement   | `/implement`                    | Sonnet · medium | code and unit tests; ticks units, logs deviations; parallel `Machop` (Haiku) units           | a decision or criterion would change |
 | Verify      | `/verify [local\|env URL]`      | session         | `verify.md` + `bruno/`: scenarios, PASS / FAIL / NOT VERIFIED per criterion; web via `Ditto` | environment; scenarios               |
-| Ship        | `/ship`                         | session         | commit, push, PR with what, how, and how to test, once the gates pass                        | the commit message                   |
-| Review      | `/review [PR] [lenses]`         | session         | `review.md`: `Mewtwo` findings, PR-thread verdicts, `reviewed_sha`                           | publishing, replies, resolutions     |
+| Publish     | `/publish`                      | session         | commit, push, PR with what, how, and how to test, once the gates pass                        | the commit message                   |
+| Inspect     | `/inspect [PR] [lenses]`        | session         | `review.md`: `Mewtwo` findings, PR-thread verdicts, `reviewed_sha`                           | publishing, replies, resolutions     |
 
 Skip `/investigate` when the tracker ticket already holds the why, the what and the criteria:
 `/plan <key>` saves it as `ticket.md` and plans from it.
 
 The loop: verify failures and open review findings (including valid human PR threads) go back
-to `/implement`; `/ship` then pushes to the open PR and `/review` re-reviews only the new
+to `/implement`; `/publish` then pushes to the open PR and `/inspect` re-reviews only the new
 delta, replying to and resolving threads on a yes. Merging stays yours.
 
 ## Project guidance
 
 Commands read the guidance for each path they touch: the nearest `AGENTS.md` (Claude Code
-loads `CLAUDE.md` files itself), plus `.github/instructions/*.instructions.md` whose `applyTo` matches. `/review` adds a root
+loads `CLAUDE.md` files itself), plus `.github/instructions/*.instructions.md` whose `applyTo` matches. `/inspect` adds a root
 `REVIEW.md`, the file Copilot's built-in review also reads, so both reviews apply one set of
 rules. When a run uncovers a reusable rule the guidance lacks, `/implement` offers to add it
 there as one line, on a yes, so guidance grows through code review instead of private notes.

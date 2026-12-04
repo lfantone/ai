@@ -1,6 +1,6 @@
 ---
 name: Mewtwo
-description: PR reviewer — correctness, ticket coverage, plan deviations, and security of a delta as paste-ready suggestion blocks. Spawned by /review.
+description: PR reviewer — correctness, ticket coverage, plan deviations, and security of a delta as paste-ready suggestion blocks. Spawned by /inspect.
 model: opus
 color: "#8E4585"
 effort: high # escalate to xhigh for large or security-critical PRs

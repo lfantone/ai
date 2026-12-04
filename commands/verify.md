@@ -63,5 +63,5 @@ green.
 I=$(mktemp) && cp "$(git rev-parse --git-path index)" "$I" && GIT_INDEX_FILE=$I git add -A && GIT_INDEX_FILE=$I git write-tree; rm -f "$I"
 ```
 
-Fix nothing here: failures go to `/implement <slug>`; all green → `/ship <slug>`. Offer to
+Fix nothing here: failures go to `/implement <slug>`; all green → `/publish <slug>`. Offer to
 post the verdict to the ticket — only on an explicit yes.

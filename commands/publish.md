@@ -10,7 +10,7 @@ W=~/.agents/work/$(basename "$(git rev-parse --path-format=absolute --git-common
 ```
 
 Work dir: `<work root>/<slug>/`. Slug: $ARGUMENTS, else the one in the branch name, else the
-newest folder in the work root. Running `/ship` is the user's yes to branch, commit, push, and
+newest folder in the work root. Running `/publish` is the user's yes to branch, commit, push, and
 open the PR: don't ask about them. The one question is the commit message.
 
 Verification, from `verify.md`'s latest run: a FAIL stops here (fix it with `/implement`, then
@@ -57,4 +57,4 @@ I=$(mktemp) && cp "$(git rev-parse --git-path index)" "$I" && GIT_INDEX_FILE=$I 
 
    Report the URL.
 
-Next: `/review`. Merging stays with the user.
+Next: `/inspect`. Merging stays with the user.
