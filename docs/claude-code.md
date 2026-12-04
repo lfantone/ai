@@ -36,14 +36,14 @@ your user settings — `$CLAUDE_CONFIG_DIR/settings.json`, else `~/.claude/setti
 - `additionalDirectories` makes the folder readable without prompts; give it the absolute
   path.
 - The `Edit` rule pre-approves writes there. Claude Code ignores `Write` rules.
-- With the sandbox on, also let shell commands write there (`/review` saves its diff):
+- With the sandbox on, also let shell commands write there (`/inspect` saves its diff):
   `"sandbox": { "filesystem": { "allowWrite": ["~/.agents/work"] } }`.
 
 ## Notes
 
 - A command's `model` applies only to the turn it runs in. Start `/investigate` and `/plan`
   in an Opus session so their follow-up turns keep it.
-- `/plan`, `/verify`, and `/review` share names with Claude Code's own commands. The picker
+- `/plan` and `/verify` share names with Claude Code's own commands. The picker
   lists both and marks the catalog's with `(user)`; pick that one.
 - Ditto lists no `tools:`, so it inherits your session's MCP servers and finds the Chrome
   DevTools tools under whatever name you registered them; `disallowedTools` keeps it from

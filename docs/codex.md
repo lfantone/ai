@@ -14,7 +14,7 @@ Re-run after pulling catalog updates. Add `--dry-run` to preview.
   canonical Markdown.
 - **Skills**: catalog skills in `.agents/skills/` or `~/.agents/skills/`.
 - **Commands**: exposed as skills because Codex has no command directory — invoke them as
-  `$investigate`, `$plan`, `$implement`, `$verify`, `$ship`, `$review`. Command model and
+  `$investigate`, `$plan`, `$implement`, `$verify`, `$publish`, `$inspect`. Command model and
   effort pins don't carry over; pick the model in your session.
 - **Global only:** the `instructions/AGENTS.md` block in `~/.codex/AGENTS.md`, between
   `<!-- ai-catalog-begin -->` / `<!-- ai-catalog-end -->`. A repository's own `AGENTS.md` is

@@ -46,4 +46,4 @@ $ARGUMENTS: an optional PR, then extra lenses (e.g. performance, accessibility).
    `resolved`, and post on yes. Resolve, on yes, those threads and human threads judged
    `addressed`. Never resolve `disagree` or `question` threads.
 
-Open findings → `/implement <slug>` in a fresh session, `/ship`, then `/review` again.
+Open findings → `/implement <slug>` in a fresh session, `/publish`, then `/inspect` again.

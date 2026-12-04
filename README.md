@@ -120,7 +120,7 @@ token-efficiency practices.
 ## Documentation
 
 - [**The workflow**](./docs/workflow.md) — `/investigate` → `/plan` → `/implement` →
-  `/verify` → `/ship` → `/review`, and why there is no orchestrator. **Start here.**
+  `/verify` → `/publish` → `/inspect`, and why there is no orchestrator. **Start here.**
 - [Claude Code setup](./docs/claude-code.md) — config dir, the state-folder settings, command names.
 - [OpenCode setup](./docs/opencode.md) — the generated `.opencode/` config.
 - [Copilot setup](./docs/copilot.md) — the generated `.github/agents/` config.

@@ -42,4 +42,4 @@ If the work, or a review finding it fixed, revealed a reusable rule for a path t
 guidance lacks, offer to add it as one line to that guidance (the file `AGENTS.md` names for
 the path, else the nearest `AGENTS.md`) — only on a yes.
 
-Next: `/verify local <slug>`, then `/ship <slug>`.
+Next: `/verify local <slug>`, then `/publish <slug>`.
