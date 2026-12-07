@@ -19,7 +19,7 @@ A browser sign-in doesn't carry over to Bruno. Use the API authentication the re
 ## Runs
 
 - With a `cookie` header, run `bru run --disable-cookies`, or the cookie jar replaces it.
-- Set `followRedirects: false` in the request's `settings` block, so a redirect to a login page
+- Set `settings: { followRedirects: false }` in the request file, so a redirect to a login page
   shows as a redirect rather than as the login page's 200.
 - Some apps reject unknown user agents, and Bruno's default looks like a bot: send the user agent
   the repository allow-lists.
