@@ -1,13 +1,18 @@
 ---
 name: tea-cli
-description: Write or fix `tea` commands for Gitea (any remote not on github.com) — PR head SHA, diff, files at a commit, reviews and unresolved comments, inline `suggestion` reviews, replies, resolving threads, opening PRs, issues. Use for any tea command, Gitea snippet, or script parsing tea output.
+description: Write or fix `tea` commands for Gitea older than 28 (e.g. 1.21), where `gt` is unreliable — PR head SHA, diff, files at a commit, reviews, unresolved threads, inline `suggestion` reviews, replies, resolving, opening PRs, issues, scripts parsing tea output. For Gitea 28+ use the `gt` skill.
 ---
 
 # tea CLI — reliable Gitea access
 
-Use this skill for the legacy `tea` CLI and Gitea 1.21. The CLI is archived. For `gt`, use
-the official `gitea/cli` `skills/gt` skill, installable with `gt skill install`; gt officially
-supports Gitea 28+, although it was also verified against Gitea 1.21 in this setup.
+## Which CLI
+
+Check the server version first: `curl -s https://<host>/api/v1/version`.
+
+- **Older than 28 (e.g. 1.21):** this skill and `tea`. `gt` targets Gitea 28+ and does not
+  work reliably against 1.21.
+- **Gitea 28+:** the official `gt` skill from `gitea/cli` (`skills/gt`; `gt skill install` in
+  gt 2.1+).
 
 Standard: raw REST API + `jq`. Pinned to **Gitea 1.21.11** (fields verified against its
 swagger); `tea` 0.16.

@@ -82,8 +82,9 @@ git clone git@github.com:lfantone/ai.git && cd ai
 
 ./scripts/install.mjs --harness github --project . --dry-run       # preview only
 
-For `gt`, use Gitea's official `gitea/cli` `skills/gt` skill: run `gt skill install`.
-`gt` officially supports Gitea 28+; it was additionally verified to work in a Gitea 1.21 setup.
+For `gt` (Gitea 28+), use Gitea's official `gitea/cli` `skills/gt` skill: `gt skill install`
+in gt 2.1+. Both skills can be installed side by side: `tea-cli` covers Gitea older than 28,
+where `gt` did not work reliably in a Gitea 1.21 setup.
 ```
 
 The installer **builds at install time** from the canonical catalog: per-harness
