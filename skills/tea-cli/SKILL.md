@@ -1,6 +1,6 @@
 ---
 name: tea-cli
-description: Write or fix `tea` commands for Gitea older than 28 (e.g. 1.21), where `gt` is unreliable — PR head SHA, diff, files at a commit, reviews, unresolved threads, inline `suggestion` reviews, replies, resolving, opening PRs, issues, scripts parsing tea output. For Gitea 28+ use the `gt` skill.
+description: Write or fix `tea` commands for Gitea older than 28 (e.g. 1.21), with fields and workarounds verified on 1.21 — PR head SHA, diff, files at a commit, reviews, unresolved threads, inline `suggestion` reviews, replies, resolving, opening PRs, issues. For Gitea 28+ use the `gt` skill.
 ---
 
 # tea CLI — reliable Gitea access
@@ -9,8 +9,10 @@ description: Write or fix `tea` commands for Gitea older than 28 (e.g. 1.21), wh
 
 Check the server version first: `curl -s https://<host>/api/v1/version`.
 
-- **Older than 28 (e.g. 1.21):** this skill and `tea`. `gt` targets Gitea 28+ and does not
-  work reliably against 1.21.
+- **Older than 28 (e.g. 1.21):** this skill and `tea`. `gt` targets Gitea 28+: on 1.21 most
+  of it works, but not its Actions commands (run logs, reruns, workflows, runners), because
+  1.21's API has no Actions run endpoints. `tea actions runs` needs 1.26 too, so read Actions
+  logs in the web UI.
 - **Gitea 28+:** the official `gt` skill from `gitea/cli` (`skills/gt`; `gt skill install` in
   gt 2.1+).
 
