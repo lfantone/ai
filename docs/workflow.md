@@ -12,7 +12,7 @@ carry.
 
 | Phase       | Command                         | Model           | Writes                                                                                       | Stops for you                        |
 | ----------- | ------------------------------- | --------------- | -------------------------------------------------------------------------------------------- | ------------------------------------ |
-| Investigate | `/investigate <key\|url\|text>` | Opus · xhigh    | `ticket.md`: why, what, acceptance criteria, scope, how to drive it                          | approve the ticket; publish it       |
+| Investigate | `/investigate <key\|url\|text>` | Opus · high     | `ticket.md`: why, what, acceptance criteria, scope, how to drive it                          | approve the ticket; publish it       |
 | Plan        | `/plan [slug\|key]`             | Opus · high     | `plan.md`: decisions, design, work units, test plan, security surface                        | approve the plan                     |
 | Implement   | `/implement`                    | Sonnet · medium | code and unit tests; ticks units, logs deviations; parallel `Machop` (Haiku) units           | a decision or criterion would change |
 | Verify      | `/verify [local\|env URL]`      | session         | `verify.md` + `bruno/`: scenarios, PASS / FAIL / NOT VERIFIED per criterion; web via `Ditto` | environment; scenarios               |
