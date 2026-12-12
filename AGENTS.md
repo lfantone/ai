@@ -252,3 +252,7 @@ Examples: `feat(agents): add mewtwo code reviewer` ·
 `docs: document conventional commits` · `refactor(commands)!: split reviewers into agents`.
 
 If a body is included, it must be a bullet list of completed tasks. Short and concise. Less than 100 words in total.
+
+`.githooks/commit-msg` checks every message with commitlint (`.commitlintrc.json`: the
+conventional config, with long body lines only a warning). The health check also lints a pull
+request's commits and its title, because a squash merge uses the title as the commit message.
