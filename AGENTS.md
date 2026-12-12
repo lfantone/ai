@@ -194,9 +194,14 @@ target dir, so users with pre-manifest installs don't keep stale copies.
 ## Validate before committing
 
 ```bash
-uvx --from skills-ref agentskills validate ./skills/<skill-name>   # skills
+uvx --from skills-ref agentskills validate ./skills/<skill-name>   # one skill
 npm test                                                            # catalog invariants + budgets
+npm run format:check                                                # Prettier
+npm run check:skills                                                # every skill
 ```
+
+The `Health check` workflow (`.github/workflows/health-check.yml`) runs the last three on every
+pull request and every push to `main`.
 
 ## Writing tests
 
