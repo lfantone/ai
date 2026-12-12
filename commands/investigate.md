@@ -2,7 +2,7 @@
 description: Investigate a request and write the ticket — why, what, acceptance criteria.
 argument-hint: "<IE-123 | issue URL | pasted thread | idea>"
 model: opus
-effort: xhigh
+effort: high
 ---
 
 Request: $ARGUMENTS — ask once if empty. Spend the effort here: the plan and the code inherit
