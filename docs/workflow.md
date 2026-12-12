@@ -34,7 +34,9 @@ session, or OpenCode with `--kind opencode`. A conductor pane (`skills/swarm/scr
 sends each command, loops verify failures and review findings back to `dev` (3 rounds by
 default), and stops before `/publish`. The HARD STOPs still wait for you: a herdr notification
 names the tab to answer in. Resume with `--from <phase>`; without `/swarm`, run
-`node <skills dir>/swarm/scripts/swarm.ts <slug>` in a herdr pane.
+`node <skills dir>/swarm/scripts/swarm.ts <slug>` in a herdr pane. When the lead splits a ticket into
+sub-issues, each runs in its own git worktree and tabs, independent ones in parallel; one that
+builds on another starts after you `/publish` that one.
 
 ## Project guidance
 
