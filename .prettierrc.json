@@ -1,3 +1,4 @@
 {
-  "proseWrap": "preserve"
+  "proseWrap": "preserve",
+  "overrides": [{ "files": "*.ts", "options": { "printWidth": 100 } }]
 }

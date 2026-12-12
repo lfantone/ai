@@ -1,86 +1,58 @@
 #!/usr/bin/env node
 /**
- * swarm — the conductor for one ticket:
+ * @file Conducts one ticket through the workflow commands, one agent session per role, each in
+ * its own herdr tab:
  *
  *   investigate → plan → implement → verify ⇄ implement → inspect ⇄ implement → (you: /publish)
  *
- * Each role is an agent session (Claude Code or OpenCode) in its own herdr tab, in a workspace
- * named after the slug. Files in the work dir carry the work between roles. Before each command
- * a role gets its rules as a message, among them: when the command is completely done, write a
- * verdict word to `<work dir>/swarm/<role>.done`. A role that settles without that file is
- * waiting for you: you get a notification, answer in its tab, and the conductor carries on.
- *
- *   node swarm.ts <slug> [ticket] [--kind claude|opencode] [--from <phase>] [--rounds <n>] [--verify <target>]
- *
- * Run it inside herdr, from the repository's checkout. Node runs this file natively (type
- * stripping), so it uses erasable TypeScript only.
+ * Usage: `node swarm.ts <slug> [ticket] [--kind claude|opencode] [--from <phase>] [--rounds <n>]
+ * [--verify <target>]`, inside herdr, from the repository's checkout.
  */
-import { execFileSync, spawnSync } from "node:child_process";
-import fs from "node:fs";
-import path from "node:path";
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { mkdir, readFile, rm } from "node:fs/promises";
+import { homedir } from "node:os";
+import { basename, dirname, join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { parseArgs as parseCommandLine, promisify } from "node:util";
 
-export const PHASES = [
-  "investigate",
-  "plan",
-  "implement",
-  "verify",
-  "inspect",
-] as const;
+const execFileAsync = promisify(execFile);
+
+export const PHASES = ["investigate", "plan", "implement", "verify", "inspect"] as const;
+
 export type Phase = (typeof PHASES)[number];
-
 export type Role = "po" | "lead" | "dev" | "verifier" | "reviewer";
+export type Kind = "claude" | "opencode";
+export type Status = "ready" | "blocked" | "stopped" | "exhausted";
 
+/**
+ * How a role behaves: its title in the brief, whether it starts each command in a new session,
+ * and its verdict words.
+ */
 interface RoleSpec {
   title: string;
-  // Start a new session before every command. The verifier keeps its session so the
-  // environment and the scenarios you approved in round 1 carry over.
   fresh: boolean;
   verdicts: Record<string, string>;
 }
 
-const DONE: Record<string, string> = {
-  DONE: "the command finished",
-  STOPPED: "you could not finish it, or the user told you to stop",
-};
-
-export const ROLES: Record<Role, RoleSpec> = {
-  po: { title: "product owner", fresh: true, verdicts: DONE },
-  lead: { title: "lead developer", fresh: true, verdicts: DONE },
-  dev: { title: "developer", fresh: true, verdicts: DONE },
-  verifier: {
-    title: "verifier",
-    fresh: false,
-    verdicts: {
-      PASS: "every scenario of the latest run passed",
-      FAIL: "at least one scenario failed",
-      BLOCKED: "a scenario could not run (environment, sign-in, access)",
-      STOPPED: DONE.STOPPED,
-    },
-  },
-  reviewer: {
-    title: "reviewer",
-    fresh: true,
-    verdicts: {
-      CLEAN: "your verdict is approve or approve-with-nits",
-      CHANGES: "your verdict is request-changes",
-      STOPPED: DONE.STOPPED,
-    },
-  },
-};
-
-export type Kind = "claude" | "opencode";
-
+/**
+ * What differs between agent kinds: the TUI command for a new session and the flag that names
+ * the session.
+ */
 interface KindSpec {
-  // The TUI command that starts a new session in place.
-  fresh: string;
-  // Native CLI arguments for `herdr agent start … -- <args>`.
-  args: (name: string) => string[];
+  newSession: string;
+  nameFlag?: string;
 }
 
-export const KINDS: Record<Kind, KindSpec> = {
-  claude: { fresh: "/clear", args: (name) => ["-n", name] },
-  opencode: { fresh: "/new", args: () => [] },
-};
+/**
+ * The role that runs a phase, the verdict that ends it, and the verdict that sends it back to the
+ * developer.
+ */
+interface Stage {
+  role: Role;
+  pass: string;
+  retry?: string;
+}
 
 export interface Options {
   slug: string;
@@ -91,166 +63,142 @@ export interface Options {
   verify: string;
 }
 
-export const USAGE =
-  "usage: swarm <slug> [ticket] [--kind claude|opencode] [--from investigate|plan|implement|verify|inspect] [--rounds <n>] [--verify <target>]";
-
-const VALUED = new Set(["--kind", "--from", "--rounds", "--verify"]);
-
-const isKind = (value: string): value is Kind => Object.hasOwn(KINDS, value);
-const isPhase = (value: string): value is Phase =>
-  (PHASES as readonly string[]).includes(value);
-
-export function parseArgs(argv: string[]): Options {
-  const raw: Record<string, string> = {
-    kind: "claude",
-    from: "investigate",
-    rounds: "3",
-    verify: "local",
-  };
-  const positional: string[] = [];
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (VALUED.has(arg)) {
-      const value = argv[i + 1];
-      if (value === undefined) throw new Error(`${arg} needs a value`);
-      raw[arg.slice(2)] = value;
-      i += 1;
-    } else if (arg.startsWith("--")) {
-      throw new Error(`unknown option ${arg}`);
-    } else {
-      positional.push(arg);
-    }
-  }
-  const [slug, ...ticket] = positional;
-  if (!slug) throw new Error("a slug is required");
-  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(slug))
-    throw new Error(`invalid slug "${slug}": use letters, digits, . _ -`);
-  if (!isKind(raw.kind))
-    throw new Error(`--kind must be one of ${Object.keys(KINDS).join(", ")}`);
-  if (!isPhase(raw.from))
-    throw new Error(`--from must be one of ${PHASES.join(", ")}`);
-  const rounds = Number(raw.rounds);
-  if (!Number.isInteger(rounds) || rounds < 1)
-    throw new Error("--rounds must be a positive integer");
-  return {
-    slug,
-    ticket: ticket.length ? ticket.join(" ") : slug,
-    kind: raw.kind,
-    from: raw.from,
-    rounds,
-    verify: raw.verify,
-  };
+export interface Verdict {
+  verdict: string;
+  reason: string;
 }
-
-// herdr agent names: [a-z][a-z0-9_-]{0,31}, unique among live agents.
-export function agentName(slug: string, role: Role): string {
-  const safe = slug.toLowerCase().replace(/[^a-z0-9_-]/g, "-");
-  return `${role}-${safe}`.slice(0, 32);
-}
-
-// One paragraph: it is sent as a chat message, so it must survive any TUI's input box.
-export function roleBrief(role: Role, slug: string, doneFile: string): string {
-  const { title, verdicts } = ROLES[role];
-  const words = Object.entries(verdicts)
-    .map(([word, meaning]) => `${word} if ${meaning}`)
-    .join("; ");
-  return [
-    `You are the ${title} in a swarm pipeline for ${slug}; a script drives it and my next message is the workflow command to run.`,
-    `The work dir slug is ${slug}: always use exactly that slug.`,
-    "Stop and ask the user wherever the command says to; they answer in this tab.",
-    `When the command is completely finished, and only then, write one word as the whole content of ${doneFile}: ${words}.`,
-    "Never write that file before you are done or while you wait for the user, and never start the next workflow command yourself.",
-    "Reply only with OK now.",
-  ].join(" ");
-}
-
-export type Status = "ready" | "blocked" | "stopped" | "exhausted";
 
 export interface Outcome {
   status: Status;
   phase: Phase | "publish";
   verdict?: string;
+  reason?: string;
 }
 
 export interface Conductor {
-  step(role: Role, prompt: string): string;
+  step(role: Role, command: string): Promise<Verdict>;
   log(message: string): void;
 }
 
+export type Herdr = <T>(args: string[]) => Promise<T>;
+
+export interface Files {
+  read(file: string): Promise<string | null>;
+  remove(file: string): Promise<void>;
+  mkdir(dir: string): Promise<void>;
+}
+
+export interface Deps {
+  herdr: Herdr;
+  files: Files;
+  sleep(ms: number): Promise<unknown>;
+  log(message: string): void;
+}
+
+export interface HerdrConductor extends Conductor {
+  setup(): Promise<void>;
+  notify(title: string, body: string): Promise<void>;
+}
+
+export interface Context {
+  slug: string;
+  repo: string;
+  workDir: string;
+  kind: Kind;
+  env?: Record<string, string>;
+}
+
+interface Session extends Context, Deps {
+  swarmDir: string;
+  env: Record<string, string>;
+}
+
+interface AgentList {
+  agents?: { name?: string | null }[];
+}
+
+interface WorkspaceList {
+  workspaces?: { label?: string; workspace_id: string }[];
+}
+
+interface CreatedWorkspace {
+  workspace: { workspace_id: string };
+  tab: { tab_id: string };
+  root_pane: { pane_id: string };
+}
+
+interface CreatedTab {
+  root_pane: { pane_id: string };
+}
+
+interface AgentInfo {
+  agent?: { agent_status?: string };
+}
+
+const STOPPED = "you could not finish it, or the user told you to stop";
+
+const FINISHED = {
+  DONE: "the command finished",
+  STOPPED,
+};
+
+export const ROLES: Record<Role, RoleSpec> = {
+  po: { title: "product owner", fresh: true, verdicts: FINISHED },
+  lead: { title: "lead developer", fresh: true, verdicts: FINISHED },
+  dev: { title: "developer", fresh: true, verdicts: FINISHED },
+  verifier: {
+    title: "verifier",
+    fresh: false,
+    verdicts: {
+      PASS: "every scenario of the latest run passed",
+      FAIL: "at least one scenario failed",
+      BLOCKED: "a scenario could not run (environment, sign-in, access)",
+      STOPPED,
+    },
+  },
+  reviewer: {
+    title: "reviewer",
+    fresh: true,
+    verdicts: {
+      CLEAN: "your verdict is approve or approve-with-nits",
+      CHANGES: "your verdict is request-changes",
+      STOPPED,
+    },
+  },
+};
+
+export const KINDS: Record<Kind, KindSpec> = {
+  claude: { newSession: "/clear", nameFlag: "-n" },
+  opencode: { newSession: "/new" },
+};
+
+export const STAGES: Record<Phase, Stage> = {
+  investigate: { role: "po", pass: "DONE" },
+  plan: { role: "lead", pass: "DONE" },
+  implement: { role: "dev", pass: "DONE" },
+  verify: { role: "verifier", pass: "PASS", retry: "FAIL" },
+  inspect: { role: "reviewer", pass: "CLEAN", retry: "CHANGES" },
+};
+
+export const USAGE =
+  "usage: swarm <slug> [ticket] [--kind claude|opencode] [--from investigate|plan|implement|verify|inspect] [--rounds <n>] [--verify <target>]";
+
+const SLUG_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const NAME_MAX = 32;
+const REASON_MAX = 200;
+const START_ATTEMPTS = 10;
+const START_RETRY_MS = 500;
+const START_TIMEOUT_MS = "120000";
+const NEW_SESSION_SETTLE_MS = 1500;
+const SETTLED_ERRORS = new Set(["agent_prompt_stalled", "agent_blocked", "timeout"]);
+
 /**
- * The pipeline. `rt.step(role, prompt)` runs one workflow command in that role's tab and
- * returns its verdict word.
+ * Variables a role's tab must share with the conductor. New herdr tabs don't inherit the creator's
+ * environment, and `CLAUDE_CONFIG_DIR` picks the Claude Code account.
  */
-export function runPipeline(
-  { slug, ticket, from, rounds, verify }: Options,
-  rt: Conductor,
-): Outcome {
-  const start = PHASES.indexOf(from);
+export const INHERITED_ENV = ["CLAUDE_CONFIG_DIR"] as const;
 
-  const once = (phase: Phase, role: Role, prompt: string): Outcome | null => {
-    const verdict = rt.step(role, prompt);
-    return verdict === "DONE" ? null : { status: "stopped", phase, verdict };
-  };
-
-  const loop = (
-    phase: Phase,
-    role: Role,
-    prompt: string,
-    pass: string,
-    retry: string,
-  ): Outcome | null => {
-    for (let round = 1; round <= rounds; round += 1) {
-      rt.log(`${phase}: round ${round} of ${rounds}`);
-      const verdict = rt.step(role, prompt);
-      if (verdict === pass) return null;
-      if (verdict !== retry)
-        return {
-          status: verdict === "BLOCKED" ? "blocked" : "stopped",
-          phase,
-          verdict,
-        };
-      if (round === rounds) return { status: "exhausted", phase, verdict };
-      const fixed = rt.step("dev", `/implement ${slug}`);
-      if (fixed !== "DONE")
-        return { status: "stopped", phase: "implement", verdict: fixed };
-    }
-    return null;
-  };
-
-  const steps: Record<Phase, () => Outcome | null> = {
-    investigate: () => once("investigate", "po", `/investigate ${ticket}`),
-    plan: () => once("plan", "lead", `/plan ${slug}`),
-    implement: () => once("implement", "dev", `/implement ${slug}`),
-    verify: () =>
-      loop("verify", "verifier", `/verify ${verify} ${slug}`, "PASS", "FAIL"),
-    inspect: () => loop("inspect", "reviewer", "/inspect", "CLEAN", "CHANGES"),
-  };
-
-  for (const phase of PHASES.slice(start)) {
-    const outcome = steps[phase]();
-    if (outcome) return outcome;
-  }
-  return { status: "ready", phase: "publish" };
-}
-
-export function summary(outcome: Outcome, slug: string): string {
-  const resume = `swarm ${slug} --from ${outcome.phase}`;
-  switch (outcome.status) {
-    case "ready":
-      return `${slug} is verified and reviewed: run /publish ${slug} in the dev tab.`;
-    case "blocked":
-      return `${outcome.phase} is BLOCKED: sort out the environment in the verifier tab, then run: ${resume}`;
-    case "exhausted":
-      return `${outcome.phase} still says ${outcome.verdict} after the last round: take over in the dev tab, then run: ${resume}`;
-    case "stopped":
-      return `${outcome.phase} stopped (${outcome.verdict}): see its tab, then run: ${resume}`;
-  }
-}
-
-// ---------------------------------------------------------------------------
-// herdr runtime
-// ---------------------------------------------------------------------------
-
+/** An error reported by the herdr CLI, with herdr's error code. */
 export class HerdrError extends Error {
   readonly code: string;
 
@@ -260,239 +208,568 @@ export class HerdrError extends Error {
   }
 }
 
-// A herdr CLI call: arguments in, the response's `.result` out. Results are loose JSON; each
-// call site casts to the few fields it reads.
-export type Herdr = (args: string[]) => any;
-
-export interface Files {
-  read(file: string): string | null;
-  remove(file: string): void;
-  mkdir(dir: string): void;
+/** Tells whether `value` names an agent kind the conductor can start. */
+function isKind(value: string): value is Kind {
+  return Object.hasOwn(KINDS, value);
 }
 
-export interface Deps {
-  herdr: Herdr;
-  files: Files;
-  sleep(ms: number): void;
-  log(message: string): void;
+/** Tells whether `value` names a pipeline phase. */
+function isPhase(value: string): value is Phase {
+  return (PHASES as readonly string[]).includes(value);
 }
 
-const parseJson = (text: string): { result?: unknown; error?: { code?: string; message?: string } } | null => {
+/**
+ * Turns command-line arguments into the conductor's options. The first positional is the slug;
+ * the rest, joined, is the ticket, which defaults to the slug.
+ * @throws when the slug is missing or invalid, or an option is unknown or out of range.
+ */
+export function parseArgs(argv: string[]): Options {
+  const { values, positionals } = parseCommandLine({
+    args: argv,
+    allowPositionals: true,
+    options: {
+      kind: { type: "string", default: "claude" },
+      from: { type: "string", default: "investigate" },
+      rounds: { type: "string", default: "3" },
+      verify: { type: "string", default: "local" },
+    },
+  });
+  const [slug, ...ticket] = positionals;
+  const rounds = Number(values.rounds);
+  assert.ok(slug, "a slug is required");
+  assert.ok(SLUG_PATTERN.test(slug), `invalid slug "${slug}": use letters, digits, . _ -`);
+  assert.ok(isKind(values.kind), `--kind must be one of ${Object.keys(KINDS).join(", ")}`);
+  assert.ok(isPhase(values.from), `--from must be one of ${PHASES.join(", ")}`);
+  assert.ok(Number.isInteger(rounds) && rounds > 0, "--rounds must be a positive integer");
+  return {
+    slug,
+    ticket: ticket.join(" ") || slug,
+    kind: values.kind,
+    from: values.from,
+    rounds,
+    verify: values.verify,
+  };
+}
+
+/** The herdr agent name for a role on a slug: lowercase, at most 32 characters, role first. */
+export function agentName(slug: string, role: Role): string {
+  const safeSlug = slug.toLowerCase().replaceAll(/[^a-z0-9_-]/g, "-");
+  return `${role}-${safeSlug}`.slice(0, NAME_MAX);
+}
+
+/** The workflow command a phase sends to its role. */
+export function commandFor(phase: Phase, { slug, ticket, verify }: Options): string {
+  switch (phase) {
+    case "investigate":
+      return `/investigate ${ticket}`;
+    case "plan":
+      return `/plan ${slug}`;
+    case "implement":
+      return `/implement ${slug}`;
+    case "verify":
+      return `/verify ${verify} ${slug}`;
+    case "inspect":
+      return "/inspect";
+  }
+}
+
+/** One verdict word with its meaning, as the brief lists it. */
+function describeVerdict([word, meaning]: [string, string]): string {
+  return `${word} if ${meaning}`;
+}
+
+/**
+ * The one-line message a role reads before each command: who it is, the slug, and how to report
+ * that the command is done (a verdict line in `doneFile`).
+ */
+export function roleBrief(role: Role, slug: string, doneFile: string): string {
+  const { title, verdicts } = ROLES[role];
+  return [
+    `You are the ${title} in a swarm pipeline for ${slug}; a script drives it and my next message is the workflow command to run.`,
+    `The work dir slug is ${slug}: always use exactly that slug.`,
+    "Stop and ask the user wherever the command says to; they answer in this tab.",
+    `When the command is completely finished, and only then, write one line as the whole content of ${doneFile}: the verdict word first, then a reason in under 15 words (e.g. "FAIL V2, V5: login redirect loops").`,
+    `Verdicts: ${Object.entries(verdicts).map(describeVerdict).join("; ")}.`,
+    "Never write that file before you are done or while you wait for the user, and never start the next workflow command yourself.",
+    "Reply only with OK now.",
+  ].join(" ");
+}
+
+/**
+ * Reads a done file: the first word of its first line is the verdict, uppercased and stripped of
+ * punctuation; the rest of that line, up to 200 characters, is the reason.
+ * @returns null when the file is missing or holds no word.
+ */
+export function parseVerdict(text: string | null): Verdict | null {
+  const [firstLine = ""] = (text ?? "").trim().split("\n");
+  const [, word = "", rest = ""] = firstLine.trim().match(/^(\S*)\s*(.*)$/) ?? [];
+  const verdict = word.replaceAll(/^[^A-Za-z]+|[^A-Za-z]+$/g, "").toUpperCase();
+  const reason = rest
+    .replace(/^[\s:—–*-]+/, "")
+    .trim()
+    .slice(0, REASON_MAX);
+  return verdict ? { verdict, reason } : null;
+}
+
+/** The outcome that ends the pipeline at `phase` with the role's verdict. */
+function endAt(status: Status, phase: Phase, { verdict, reason }: Verdict): Outcome {
+  return { status, phase, verdict, reason };
+}
+
+/** The status for a verdict that is neither a pass nor a retry. */
+function statusOf({ verdict }: Verdict): Status {
+  return verdict === "BLOCKED" ? "blocked" : "stopped";
+}
+
+/**
+ * Runs one phase. A phase with a retry verdict loops: on a retry the developer fixes it and the
+ * phase runs again, up to `rounds` times.
+ * @returns null when the phase passes, or the outcome that ends the pipeline.
+ */
+async function runPhase(
+  phase: Phase,
+  options: Options,
+  conductor: Conductor,
+  round = 1,
+): Promise<Outcome | null> {
+  const { role, pass, retry } = STAGES[phase];
+  if (retry) conductor.log(`${phase}: round ${round} of ${options.rounds}`);
+  const result = await conductor.step(role, commandFor(phase, options));
+  if (result.verdict === pass) return null;
+  if (result.verdict !== retry) return endAt(statusOf(result), phase, result);
+  if (round === options.rounds) return endAt("exhausted", phase, result);
+  const fix = await conductor.step(STAGES.implement.role, commandFor("implement", options));
+  if (fix.verdict !== STAGES.implement.pass) return endAt("stopped", "implement", fix);
+  return runPhase(phase, options, conductor, round + 1);
+}
+
+/** Runs `phases` in order and stops at the first one that ends the pipeline. */
+async function runPhases(
+  [phase, ...rest]: readonly Phase[],
+  options: Options,
+  conductor: Conductor,
+): Promise<Outcome> {
+  if (!phase) return { status: "ready", phase: "publish" };
+  const outcome = await runPhase(phase, options, conductor);
+  return outcome ?? runPhases(rest, options, conductor);
+}
+
+/**
+ * Runs the pipeline from `options.from` to the end, or until a phase stops it. `conductor.step`
+ * runs one workflow command in a role's tab and resolves with that role's verdict.
+ */
+export function runPipeline(options: Options, conductor: Conductor): Promise<Outcome> {
+  return runPhases(PHASES.slice(PHASES.indexOf(options.from)), options, conductor);
+}
+
+/** What the user reads at the end: what happened, why, and the command that resumes. */
+export function summary(outcome: Outcome, slug: string): string {
+  const resume = `swarm ${slug} --from ${outcome.phase}`;
+  const said = outcome.reason ? `${outcome.verdict}: ${outcome.reason}` : outcome.verdict;
+  switch (outcome.status) {
+    case "ready":
+      return `${slug} is verified and reviewed: run /publish ${slug} in the dev tab.`;
+    case "blocked":
+      return `${outcome.phase} is ${said}. Fix the environment in the verifier tab, then: ${resume}`;
+    case "exhausted":
+      return `${outcome.phase} still says ${said} after the last round. Take over, then: ${resume}`;
+    case "stopped":
+      return `${outcome.phase} stopped with ${said}. See its tab, then: ${resume}`;
+  }
+}
+
+/** Parses JSON, or returns null when the text is not JSON. */
+function parseJson(
+  text: string,
+): { result?: unknown; error?: { code?: string; message?: string } } | null {
   try {
     return JSON.parse(text);
   } catch {
     return null;
   }
-};
-
-// herdr prints results on stdout and `{"error":{"code","message"}}` on stderr.
-const herdrCli: Herdr = (args) => {
-  const run = spawnSync("herdr", args, { encoding: "utf8" });
-  const out = (run.stdout || "").trim();
-  const err = (run.stderr || "").trim();
-  const parsed = parseJson(out) ?? {};
-  const error = parsed.error ?? parseJson(err)?.error;
-  if (run.status !== 0 || error)
-    throw new HerdrError(
-      error?.code ?? "herdr_failed",
-      error?.message ?? (err || out || `exit ${run.status}`),
-    );
-  return parsed.result ?? {};
-};
-
-const realDeps: Deps = {
-  herdr: herdrCli,
-  files: {
-    read: (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null),
-    remove: (file) => fs.rmSync(file, { force: true }),
-    mkdir: (dir) => fs.mkdirSync(dir, { recursive: true }),
-  },
-  sleep: (ms) => {
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-  },
-  log: (message) => console.log(`[swarm] ${message}`),
-};
-
-const SETTLED_ERRORS = new Set([
-  "agent_prompt_stalled",
-  "agent_blocked",
-  "timeout",
-]);
-
-export function createHerdrRuntime(
-  { slug, repo, workDir, kind }: { slug: string; repo: string; workDir: string; kind: Kind },
-  deps: Partial<Deps> = {},
-) {
-  const { herdr, files, sleep, log } = { ...realDeps, ...deps };
-  const swarmDir = path.join(workDir, slug, "swarm");
-  const doneFile = (role: Role) => path.join(swarmDir, `${role}.done`);
-
-  const notify = (title: string, body: string) => {
-    try {
-      herdr(["notification", "show", title, "--body", body, "--sound", "request"]);
-    } catch {
-      // A missed notification must not stop the pipeline; the log line still shows it.
-    }
-  };
-
-  // A prompt whose settle is handled by the caller: a stalled or blocked submission is not fatal.
-  const prompt = (name: string, text: string) => {
-    try {
-      herdr(["agent", "prompt", name, text, "--wait"]);
-    } catch (error) {
-      if (!(error instanceof HerdrError && SETTLED_ERRORS.has(error.code)))
-        throw error;
-    }
-  };
-
-  // A fresh tab's shell can take a moment to reach its prompt: retry the start briefly.
-  const startAgent = (role: Role, pane: string) => {
-    const name = agentName(slug, role);
-    const args = [
-      "agent", "start", name, "--kind", kind, "--pane", pane, "--timeout", "120000",
-      "--", ...KINDS[kind].args(name),
-    ];
-    for (let attempt = 1; ; attempt += 1) {
-      try {
-        herdr(args);
-        return;
-      } catch (error) {
-        if (!(error instanceof HerdrError)) throw error;
-        // Blocked at startup, e.g. Claude Code's folder-trust prompt: the user answers it.
-        if (error.code === "agent_not_ready") {
-          notify(`${name} needs you`, `It stopped while starting up: answer it in the ${role} tab.`);
-          log(`${name} is waiting for you while starting up: answer it in the ${role} tab`);
-          herdr(["agent", "wait", name, "--until", "idle", "--until", "done"]);
-          return;
-        }
-        if (error.code === "agent_name_taken" || attempt >= 10) throw error;
-        sleep(500);
-      }
-    }
-  };
-
-  const setup = () => {
-    files.mkdir(swarmDir);
-    const { agents = [] } = herdr(["agent", "list"]) as {
-      agents?: { name?: string | null }[];
-    };
-    const running = new Set(agents.map((agent) => agent.name));
-    const missing = (Object.keys(ROLES) as Role[]).filter(
-      (role) => !running.has(agentName(slug, role)),
-    );
-    if (missing.length === 0) return;
-    const label = `swarm ${slug}`;
-    const { workspaces = [] } = herdr(["workspace", "list"]) as {
-      workspaces?: { label?: string; workspace_id: string }[];
-    };
-    let workspace = workspaces.find((ws) => ws.label === label)?.workspace_id;
-    const panes: string[] = [];
-    if (!workspace) {
-      const created = herdr([
-        "workspace", "create", "--cwd", repo, "--label", label, "--no-focus",
-      ]) as {
-        workspace: { workspace_id: string };
-        tab: { tab_id: string };
-        root_pane: { pane_id: string };
-      };
-      workspace = created.workspace.workspace_id;
-      herdr(["tab", "rename", created.tab.tab_id, missing[0]]);
-      panes.push(created.root_pane.pane_id);
-    }
-    for (const role of missing.slice(panes.length)) {
-      const tab = herdr([
-        "tab", "create", "--workspace", workspace, "--cwd", repo, "--label", role, "--no-focus",
-      ]) as { root_pane: { pane_id: string } };
-      panes.push(tab.root_pane.pane_id);
-    }
-    missing.forEach((role, index) => {
-      log(`starting ${agentName(slug, role)} (${kind})`);
-      startAgent(role, panes[index]);
-    });
-  };
-
-  const state = (name: string): string | undefined =>
-    (herdr(["agent", "get", name]) as { agent?: { agent_status?: string } })
-      .agent?.agent_status;
-
-  const step = (role: Role, command: string): string => {
-    const name = agentName(slug, role);
-    const file = doneFile(role);
-    files.remove(file);
-    if (ROLES[role].fresh) {
-      herdr(["agent", "prompt", name, KINDS[kind].fresh]);
-      sleep(1500);
-    }
-    prompt(name, roleBrief(role, slug, file));
-    log(`${name} ← ${command}`);
-    prompt(name, command);
-    for (;;) {
-      herdr(["agent", "wait", name]);
-      const verdict = files.read(file)?.trim().split(/\s+/)[0]?.toUpperCase();
-      if (verdict) {
-        log(`${name} → ${verdict}`);
-        return verdict;
-      }
-      const why = state(name) === "blocked" ? "is asking for approval" : "is waiting for you";
-      notify(`${name} needs you`, `Answer it in the ${role} tab.`);
-      log(`${name} ${why}: answer it in the ${role} tab`);
-      herdr(["agent", "wait", name, "--until", "working"]);
-    }
-  };
-
-  return { setup, step, log, notify };
 }
 
-// ---------------------------------------------------------------------------
-// CLI
-// ---------------------------------------------------------------------------
-
-// The same folder the workflow commands resolve: ~/.agents/work/<main checkout's name>.
-function workRoot(): string {
-  const common = execFileSync(
-    "git",
-    ["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    { encoding: "utf8" },
-  ).trim();
-  const repoDir = common.replace(/\/\.git$/, "");
-  return path.join(process.env.HOME ?? "", ".agents", "work", path.basename(repoDir));
+/** Builds a HerdrError from herdr's JSON error output, or from `fallback` without one. */
+function herdrErrorFrom(output: string, fallback: string): HerdrError {
+  const error = parseJson(output)?.error;
+  return new HerdrError(
+    error?.code ?? "herdr_failed",
+    error?.message ?? (output.trim() || fallback),
+  );
 }
 
-function main(argv: string[]): number {
-  let options: Options;
+/** Rethrows a failed herdr process as a HerdrError; herdr prints its JSON error on stderr. */
+function rethrowAsHerdrError(failure: unknown): never {
+  const { stderr = "", message = String(failure) } = failure as {
+    stderr?: string;
+    message?: string;
+  };
+  throw herdrErrorFrom(stderr, message);
+}
+
+/** Runs the herdr CLI and resolves with the `result` of its JSON response. */
+async function herdrCli<T>(args: string[]): Promise<T> {
+  const { stdout } = await execFileAsync("herdr", args, {
+    encoding: "utf8",
+  }).catch(rethrowAsHerdrError);
+  const response = parseJson(stdout);
+  if (response?.error) throw herdrErrorFrom(stdout, "herdr failed");
+  return (response?.result ?? {}) as T;
+}
+
+/** Reads a text file, or resolves with null when it does not exist. */
+async function readIfExists(file: string): Promise<string | null> {
   try {
-    options = parseArgs(argv);
+    return await readFile(file, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+/** Deletes a file; a missing file is not an error. */
+async function removeFile(file: string): Promise<void> {
+  await rm(file, { force: true });
+}
+
+/** Creates a directory and its parents. */
+async function makeDir(dir: string): Promise<void> {
+  await mkdir(dir, { recursive: true });
+}
+
+/** Prints a conductor line. */
+function printLine(message: string): void {
+  console.log(`[swarm] ${message}`);
+}
+
+const NODE_DEPS: Deps = {
+  herdr: herdrCli,
+  files: { read: readIfExists, remove: removeFile, mkdir: makeDir },
+  sleep,
+  log: printLine,
+};
+
+/** The file a role writes its verdict line to. */
+function doneFile({ swarmDir }: Session, role: Role): string {
+  return join(swarmDir, `${role}.done`);
+}
+
+/** The native arguments that start an agent of `kind` under `name`. */
+function agentArgs(kind: Kind, name: string): string[] {
+  const { nameFlag } = KINDS[kind];
+  return nameFlag ? [nameFlag, name] : [];
+}
+
+/** One herdr flag: `["--cwd", "/repo"]`, or `["--no-focus"]` for a `true` switch. */
+function toFlag([key, value]: [string, string | true]): string[] {
+  const flag = `--${key.replaceAll(/[A-Z]/g, "-$&").toLowerCase()}`;
+  return value === true ? [flag] : [flag, value];
+}
+
+/** herdr flags from named options: `{ cwd: "/repo", noFocus: true }` → `--cwd /repo --no-focus`. */
+function flags(options: Record<string, string | true>): string[] {
+  return Object.entries(options).flatMap(toFlag);
+}
+
+/** One `--env NAME=value` pair. */
+function toEnvFlag([name, value]: [string, string]): string[] {
+  return ["--env", `${name}=${value}`];
+}
+
+/** The `--env` flags that give a new tab the conductor's inherited variables. */
+function envFlags(env: Record<string, string>): string[] {
+  return Object.entries(env).flatMap(toEnvFlag);
+}
+
+/** Tells whether an environment entry has a value. */
+function isSet([, value]: [string, string | undefined]): value is string {
+  return Boolean(value);
+}
+
+/** The variables in `INHERITED_ENV` that are set in `env`, for the tabs the conductor opens. */
+export function inheritedEnv(env: Record<string, string | undefined>): Record<string, string> {
+  const entries = INHERITED_ENV.map(function entryOf(name): [string, string | undefined] {
+    return [name, env[name]];
+  });
+  return Object.fromEntries(entries.filter(isSet));
+}
+
+/** Tells whether `error` is a HerdrError with one of `codes`. */
+function isHerdrError(error: unknown, ...codes: string[]): error is HerdrError {
+  return error instanceof HerdrError && codes.includes(error.code);
+}
+
+/** Shows a herdr notification. Never throws: a missed notification must not stop the pipeline. */
+async function notify(session: Session, title: string, body: string): Promise<void> {
+  try {
+    await session.herdr(["notification", "show", title, ...flags({ body, sound: "request" })]);
+  } catch {
+    session.log(`notification failed: ${title}`);
+  }
+}
+
+/** Tells the user a role is waiting for them, by notification and in the log. */
+async function callUser(session: Session, role: Role, why: string): Promise<void> {
+  const name = agentName(session.slug, role);
+  await notify(session, `${name} needs you`, `Answer it in the ${role} tab.`);
+  session.log(`${name} ${why}: answer it in the ${role} tab`);
+}
+
+/**
+ * Submits a message and waits for the agent to settle. A stalled or blocked submission settles
+ * later, so it is not an error.
+ */
+async function submit(session: Session, name: string, text: string): Promise<void> {
+  try {
+    await session.herdr(["agent", "prompt", name, text, "--wait"]);
+  } catch (error) {
+    if (!isHerdrError(error, ...SETTLED_ERRORS)) throw error;
+  }
+}
+
+/**
+ * Starts a role's agent in `pane`. A fresh tab's shell may not be at its prompt yet, so other
+ * errors are retried a few times. An agent that stops at startup (a trust prompt) waits for the
+ * user.
+ */
+async function startAgent(session: Session, role: Role, pane: string, attempt = 1): Promise<void> {
+  const name = agentName(session.slug, role);
+  try {
+    await session.herdr([
+      "agent",
+      "start",
+      name,
+      ...flags({ kind: session.kind, pane, timeout: START_TIMEOUT_MS }),
+      "--",
+      ...agentArgs(session.kind, name),
+    ]);
+  } catch (error) {
+    if (isHerdrError(error, "agent_not_ready")) {
+      await callUser(session, role, "is waiting for you while starting up");
+      await session.herdr(["agent", "wait", name, "--until", "idle", "--until", "done"]);
+      return;
+    }
+    if (isHerdrError(error, "agent_name_taken") || attempt >= START_ATTEMPTS) throw error;
+    await session.sleep(START_RETRY_MS);
+    await startAgent(session, role, pane, attempt + 1);
+  }
+}
+
+/** Opens one tab per role in `workspace`, in order, and resolves with their pane ids. */
+async function openTabs(
+  session: Session,
+  workspace: string,
+  [role, ...rest]: Role[],
+): Promise<string[]> {
+  if (!role) return [];
+  const tab = await session.herdr<CreatedTab>([
+    "tab",
+    "create",
+    ...flags({ workspace, cwd: session.repo, label: role, noFocus: true }),
+    ...envFlags(session.env),
+  ]);
+  return [tab.root_pane.pane_id, ...(await openTabs(session, workspace, rest))];
+}
+
+/**
+ * Opens a pane for each role: in the slug's workspace if it exists, else in a new workspace whose
+ * first tab goes to the first role.
+ */
+async function openPanes(session: Session, roles: Role[]): Promise<string[]> {
+  const label = `swarm ${session.slug}`;
+  const { workspaces = [] } = await session.herdr<WorkspaceList>(["workspace", "list"]);
+  const existing = workspaces.find(function hasLabel(ws) {
+    return ws.label === label;
+  });
+  if (existing) return openTabs(session, existing.workspace_id, roles);
+  const created = await session.herdr<CreatedWorkspace>([
+    "workspace",
+    "create",
+    ...flags({ cwd: session.repo, label, noFocus: true }),
+    ...envFlags(session.env),
+  ]);
+  const [first, ...rest] = roles;
+  await session.herdr(["tab", "rename", created.tab.tab_id, first]);
+  return [
+    created.root_pane.pane_id,
+    ...(await openTabs(session, created.workspace.workspace_id, rest)),
+  ];
+}
+
+/** The roles whose agent is not running. */
+async function missingRoles(session: Session): Promise<Role[]> {
+  const { agents = [] } = await session.herdr<AgentList>(["agent", "list"]);
+  const running = new Set(
+    agents.map(function nameOf(agent) {
+      return agent.name;
+    }),
+  );
+  return (Object.keys(ROLES) as Role[]).filter(function isMissing(role) {
+    return !running.has(agentName(session.slug, role));
+  });
+}
+
+/** Starts each role's agent in the pane at the same position, one after the other. */
+async function startAgents(
+  session: Session,
+  [role, ...roles]: Role[],
+  [pane, ...panes]: string[],
+): Promise<void> {
+  if (!role) return;
+  session.log(`starting ${agentName(session.slug, role)} (${session.kind})`);
+  await startAgent(session, role, pane);
+  await startAgents(session, roles, panes);
+}
+
+/** Starts an agent for every role that has none, reusing the slug's workspace when it exists. */
+async function setup(session: Session): Promise<void> {
+  await session.files.mkdir(session.swarmDir);
+  const roles = await missingRoles(session);
+  if (roles.length === 0) return;
+  await startAgents(session, roles, await openPanes(session, roles));
+}
+
+/**
+ * Waits until the role writes its verdict. Each time it settles without one, it is waiting for the
+ * user: call them and wait for their answer.
+ */
+async function awaitVerdict(session: Session, role: Role, file: string): Promise<Verdict> {
+  const name = agentName(session.slug, role);
+  await session.herdr(["agent", "wait", name]);
+  const result = parseVerdict(await session.files.read(file));
+  if (result) {
+    session.log(`${name} → ${result.verdict}${result.reason ? ` (${result.reason})` : ""}`);
+    return result;
+  }
+  const { agent } = await session.herdr<AgentInfo>(["agent", "get", name]);
+  await callUser(
+    session,
+    role,
+    agent?.agent_status === "blocked" ? "is asking for approval" : "is waiting for you",
+  );
+  await session.herdr(["agent", "wait", name, "--until", "working"]);
+  return awaitVerdict(session, role, file);
+}
+
+/**
+ * Runs one workflow command in a role's tab: a new session if the role is fresh, its brief, the
+ * command, then its verdict.
+ */
+async function step(session: Session, role: Role, command: string): Promise<Verdict> {
+  const name = agentName(session.slug, role);
+  const file = doneFile(session, role);
+  await session.files.remove(file);
+  if (ROLES[role].fresh) {
+    await session.herdr(["agent", "prompt", name, KINDS[session.kind].newSession]);
+    await session.sleep(NEW_SESSION_SETTLE_MS);
+  }
+  await submit(session, name, roleBrief(role, session.slug, file));
+  session.log(`${name} ← ${command}`);
+  await submit(session, name, command);
+  return awaitVerdict(session, role, file);
+}
+
+/**
+ * The conductor that drives roles through herdr. `deps` replaces the Node-backed herdr CLI, file
+ * system, timer, and log (tests pass fakes).
+ */
+export function createHerdrConductor(context: Context, deps: Partial<Deps> = {}): HerdrConductor {
+  const session: Session = {
+    ...NODE_DEPS,
+    ...deps,
+    ...context,
+    swarmDir: join(context.workDir, context.slug, "swarm"),
+    env: context.env ?? {},
+  };
+  return {
+    setup() {
+      return setup(session);
+    },
+    step(role: Role, command: string) {
+      return step(session, role, command);
+    },
+    notify(title: string, body: string) {
+      return notify(session, title, body);
+    },
+    log(message: string) {
+      session.log(message);
+    },
+  };
+}
+
+/** Runs git and resolves with its trimmed output. */
+async function git(...args: string[]): Promise<string> {
+  const { stdout } = await execFileAsync("git", args, { encoding: "utf8" });
+  return stdout.trim();
+}
+
+/** The work root the workflow commands use: `~/.agents/work/<main checkout's folder name>`. */
+async function workRoot(): Promise<string> {
+  const commonDir = await git("rev-parse", "--path-format=absolute", "--git-common-dir");
+  const mainCheckout = basename(commonDir) === ".git" ? dirname(commonDir) : commonDir;
+  return join(homedir(), ".agents", "work", basename(mainCheckout));
+}
+
+/** Parses the command line, or prints the usage and resolves with null. */
+function optionsOrUsage(argv: string[]): Options | null {
+  try {
+    return parseArgs(argv);
   } catch (error) {
     console.error(`swarm: ${(error as Error).message}\n${USAGE}`);
-    return 2;
+    return null;
   }
+}
+
+/** The checkout's root and its work root, or null outside a git checkout. */
+async function repoPaths(): Promise<[repo: string, workDir: string] | null> {
+  try {
+    return await Promise.all([git("rev-parse", "--show-toplevel"), workRoot()]);
+  } catch {
+    console.error("swarm: run it from the repository's checkout.");
+    return null;
+  }
+}
+
+/** `NAME=value` pairs for the log. */
+function describeEnv(env: Record<string, string>): string {
+  return Object.entries(env)
+    .map(function pair([name, value]) {
+      return `${name}=${value}`;
+    })
+    .join(", ");
+}
+
+/** Runs the conductor from the command line and resolves with the exit code. */
+async function main(argv: string[]): Promise<number> {
+  const options = optionsOrUsage(argv);
+  if (!options) return 2;
   if (process.env.HERDR_ENV !== "1") {
     console.error("swarm: not running inside herdr. Start it from a herdr pane.");
     return 2;
   }
-  let repo: string;
-  let workDir: string;
+  const paths = await repoPaths();
+  if (!paths) return 2;
+  const [repo, workDir] = paths;
+  const env = inheritedEnv(process.env);
+  const conductor = createHerdrConductor({
+    slug: options.slug,
+    repo,
+    workDir,
+    kind: options.kind,
+    env,
+  });
+  if (Object.keys(env).length) conductor.log(`roles inherit ${describeEnv(env)}`);
   try {
-    repo = execFileSync("git", ["rev-parse", "--show-toplevel"], {
-      encoding: "utf8",
-    }).trim();
-    workDir = workRoot();
-  } catch {
-    console.error("swarm: run it from the repository's checkout.");
-    return 2;
-  }
-  const rt = createHerdrRuntime({ slug: options.slug, repo, workDir, kind: options.kind });
-  try {
-    rt.setup();
-    const outcome = runPipeline(options, rt);
+    await conductor.setup();
+    const outcome = await runPipeline(options, conductor);
     const message = summary(outcome, options.slug);
-    rt.log(message);
-    rt.notify(`swarm ${options.slug}: ${outcome.status}`, message);
+    conductor.log(message);
+    await conductor.notify(`swarm ${options.slug}: ${outcome.status}`, message);
     return outcome.status === "ready" ? 0 : 1;
   } catch (error) {
-    rt.log(`failed: ${(error as Error).message}`);
+    conductor.log(`failed: ${(error as Error).message}`);
     return 1;
   }
 }
 
-if (import.meta.main) process.exitCode = main(process.argv.slice(2));
+if (import.meta.main) process.exitCode = await main(process.argv.slice(2));

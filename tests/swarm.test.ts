@@ -3,18 +3,27 @@ import test from "node:test";
 
 import {
   agentName,
-  createHerdrRuntime,
+  commandFor,
   type Conductor,
+  createHerdrConductor,
   type Deps,
+  HerdrError,
+  INHERITED_ENV,
+  inheritedEnv,
+  KINDS,
   type Kind,
   type Options,
   type Outcome,
+  PHASES,
   parseArgs,
+  parseVerdict,
   type Role,
   ROLES,
   roleBrief,
   runPipeline,
+  STAGES,
   summary,
+  type Verdict,
 } from "../skills/swarm/scripts/swarm.ts";
 
 const OPTIONS: Options = {
@@ -26,198 +35,238 @@ const OPTIONS: Options = {
   verify: "local",
 };
 
-// A conductor whose roles answer from a script: verdicts[role] is consumed in order, and any
-// role without a scripted answer reports DONE.
-const scripted = (verdicts: Partial<Record<Role, string[]>>) => {
-  const queues = new Map(
-    Object.entries(verdicts).map(([role, list]) => [role, [...list]]),
-  );
-  const steps: string[] = [];
-  const rt: Conductor = {
-    log: () => {},
-    step: (role, prompt) => {
-      steps.push(`${role} ${prompt}`);
-      return queues.get(role)?.shift() ?? "DONE";
-    },
-  };
-  return { rt, steps };
-};
+const ALL_ROLES = Object.keys(ROLES) as Role[];
 
-test("a clean run walks every phase once and stops before /publish", () => {
+/** A step as the pipeline asked for it: the role and the command it ran. */
+type Step = [Role, string];
+
+/** The step a phase runs, built from the phase table so the tests follow it. */
+function stepOf(phase: (typeof PHASES)[number], options = OPTIONS): Step {
+  return [STAGES[phase].role, commandFor(phase, options)];
+}
+
+/**
+ * A conductor whose roles answer from a script: `lines[role]` holds the done-file lines each role
+ * writes, in order; a role with nothing scripted writes its stage's pass verdict.
+ */
+function scriptedConductor(lines: Partial<Record<Role, string[]>>) {
+  const queues = new Map(Object.entries(lines).map(copyQueue));
+  const steps: Step[] = [];
+  const conductor: Conductor = {
+    async step(role, command) {
+      steps.push([role, command]);
+      const line = queues.get(role)?.shift() ?? passOf(role);
+      return parseVerdict(line) as Verdict;
+    },
+    log() {},
+  };
+  return { conductor, steps };
+}
+
+/** A queue entry whose list the conductor can consume without touching the caller's array. */
+function copyQueue([role, list]: [string, string[] | undefined]): [string, string[]] {
+  return [role, [...(list ?? [])]];
+}
+
+/** The verdict that passes the stage a role runs. */
+function passOf(role: Role): string {
+  const phase = PHASES.find(function runsAs(candidate) {
+    return STAGES[candidate].role === role;
+  });
+  return phase ? STAGES[phase].pass : "DONE";
+}
+
+test("runPipeline: a clean run walks every phase once and ends ready to publish", async () => {
   // Arrange
-  const { rt, steps } = scripted({ verifier: ["PASS"], reviewer: ["CLEAN"] });
+  const { conductor, steps } = scriptedConductor({});
 
   // Act
-  const outcome = runPipeline(OPTIONS, rt);
+  const outcome = await runPipeline(OPTIONS, conductor);
 
   // Assert
   assert.deepEqual(outcome, { status: "ready", phase: "publish" });
-  assert.deepEqual(steps, [
-    "po /investigate OC-1",
-    "lead /plan OC-1",
-    "dev /implement OC-1",
-    "verifier /verify local OC-1",
-    "reviewer /inspect",
-  ]);
-  assert.equal(
-    steps.some((step) => step.includes("/publish")),
-    false,
+  assert.deepEqual(
+    steps,
+    PHASES.map((phase) => stepOf(phase)),
   );
 });
 
-test("a failed verify goes back to the developer and verifies again", () => {
+test("runPipeline: a retry verdict sends the phase to the developer and runs it again", async () => {
   // Arrange
-  const { rt, steps } = scripted({
-    verifier: ["FAIL", "PASS"],
-    reviewer: ["CLEAN"],
+  const { verify, inspect } = STAGES;
+  const { conductor, steps } = scriptedConductor({
+    [verify.role]: [`${verify.retry} V2 failed`, verify.pass],
+    [inspect.role]: [`${inspect.retry} one must-fix`, inspect.pass],
   });
 
   // Act
-  const outcome = runPipeline({ ...OPTIONS, from: "verify" }, rt);
+  const outcome = await runPipeline({ ...OPTIONS, from: "verify" }, conductor);
 
   // Assert
   assert.equal(outcome.status, "ready");
   assert.deepEqual(steps, [
-    "verifier /verify local OC-1",
-    "dev /implement OC-1",
-    "verifier /verify local OC-1",
-    "reviewer /inspect",
+    stepOf("verify"),
+    stepOf("implement"),
+    stepOf("verify"),
+    stepOf("inspect"),
+    stepOf("implement"),
+    stepOf("inspect"),
   ]);
 });
 
-test("review findings go back to the developer and are reviewed again", () => {
+test("runPipeline: a phase still failing after the last round ends exhausted with its verdict and reason", async () => {
   // Arrange
-  const { rt, steps } = scripted({ reviewer: ["CHANGES", "CLEAN"] });
+  const { verify } = STAGES;
+  const { conductor, steps } = scriptedConductor({
+    [verify.role]: [`${verify.retry} V1`, `${verify.retry} V2 still red`],
+  });
 
   // Act
-  const outcome = runPipeline({ ...OPTIONS, from: "inspect" }, rt);
-
-  // Assert
-  assert.equal(outcome.status, "ready");
-  assert.deepEqual(steps, [
-    "reviewer /inspect",
-    "dev /implement OC-1",
-    "reviewer /inspect",
-  ]);
-});
-
-test("the verify loop gives up after the last round without another fix", () => {
-  // Arrange
-  const { rt, steps } = scripted({ verifier: ["FAIL", "FAIL"] });
-
-  // Act
-  const outcome = runPipeline({ ...OPTIONS, from: "verify", rounds: 2 }, rt);
+  const outcome = await runPipeline({ ...OPTIONS, from: "verify", rounds: 2 }, conductor);
 
   // Assert
   assert.deepEqual(outcome, {
     status: "exhausted",
     phase: "verify",
-    verdict: "FAIL",
+    verdict: verify.retry,
+    reason: "V2 still red",
   });
-  assert.deepEqual(steps, [
-    "verifier /verify local OC-1",
-    "dev /implement OC-1",
-    "verifier /verify local OC-1",
-  ]);
+  assert.deepEqual(steps, [stepOf("verify"), stepOf("implement"), stepOf("verify")]);
 });
 
-test("a blocked verify stops the pipeline instead of sending it to the developer", () => {
+test("runPipeline: BLOCKED ends the pipeline as blocked without involving the developer", async () => {
   // Arrange
-  const { rt, steps } = scripted({ verifier: ["BLOCKED"] });
+  const { conductor, steps } = scriptedConductor({
+    [STAGES.verify.role]: ["BLOCKED staging sign-in expired"],
+  });
 
   // Act
-  const outcome = runPipeline({ ...OPTIONS, from: "verify" }, rt);
+  const outcome = await runPipeline({ ...OPTIONS, from: "verify" }, conductor);
 
   // Assert
   assert.deepEqual(outcome, {
     status: "blocked",
     phase: "verify",
     verdict: "BLOCKED",
+    reason: "staging sign-in expired",
   });
-  assert.deepEqual(steps, ["verifier /verify local OC-1"]);
+  assert.deepEqual(steps, [stepOf("verify")]);
 });
 
-test("a role that stops ends the pipeline at its phase", () => {
+test("runPipeline: any other verdict stops the pipeline at the phase that gave it", async () => {
   // Arrange
-  const { rt, steps } = scripted({ lead: ["STOPPED"] });
+  const { conductor, steps } = scriptedConductor({
+    [STAGES.plan.role]: ["STOPPED user wants a smaller scope"],
+  });
 
   // Act
-  const outcome = runPipeline(OPTIONS, rt);
+  const outcome = await runPipeline(OPTIONS, conductor);
 
   // Assert
   assert.deepEqual(outcome, {
     status: "stopped",
     phase: "plan",
     verdict: "STOPPED",
+    reason: "user wants a smaller scope",
   });
-  assert.deepEqual(steps, ["po /investigate OC-1", "lead /plan OC-1"]);
+  assert.deepEqual(steps, [stepOf("investigate"), stepOf("plan")]);
 });
 
-test("a developer who stops mid-loop ends the pipeline at implement", () => {
+test("runPipeline: a developer who stops during a fix ends the pipeline at implement", async () => {
   // Arrange
-  const { rt } = scripted({ verifier: ["FAIL"], dev: ["STOPPED"] });
+  const { conductor } = scriptedConductor({
+    [STAGES.verify.role]: [`${STAGES.verify.retry} V3`],
+    [STAGES.implement.role]: ["STOPPED"],
+  });
 
   // Act
-  const outcome = runPipeline({ ...OPTIONS, from: "verify" }, rt);
+  const outcome = await runPipeline({ ...OPTIONS, from: "verify" }, conductor);
 
   // Assert
   assert.deepEqual(outcome, {
     status: "stopped",
     phase: "implement",
     verdict: "STOPPED",
+    reason: "",
   });
 });
 
-test("the verify target and the ticket reach their commands", () => {
+test("commandFor: the ticket, slug, and verify target reach the commands", () => {
   // Arrange
-  const { rt, steps } = scripted({ verifier: ["PASS"], reviewer: ["CLEAN"] });
   const options: Options = {
     ...OPTIONS,
+    slug: "logout",
     ticket: "add a logout button",
     verify: "env https://staging.example.com",
   };
 
   // Act
-  runPipeline(options, rt);
+  const commands = PHASES.map((phase) => commandFor(phase, options));
 
   // Assert
-  assert.equal(steps[0], "po /investigate add a logout button");
-  assert.equal(steps[3], "verifier /verify env https://staging.example.com OC-1");
+  assert.deepEqual(commands, [
+    "/investigate add a logout button",
+    "/plan logout",
+    "/implement logout",
+    "/verify env https://staging.example.com logout",
+    "/inspect",
+  ]);
 });
 
-test("parseArgs defaults to Claude, the ticket to the slug, and keeps free-text tickets", () => {
+test("parseArgs: turns the command line into options, with defaults", () => {
   // Arrange
-  const cases = [
+  const argvs = [
     ["OC-12"],
     ["logout", "add", "a", "logout", "button", "--rounds", "2"],
     ["OC-12", "--kind", "opencode", "--from", "verify", "--verify", "env https://x.test"],
   ];
 
   // Act
-  const parsed = cases.map(parseArgs);
+  const parsed = argvs.map(parseArgs);
 
   // Assert
   assert.deepEqual(parsed, [
-    { slug: "OC-12", ticket: "OC-12", kind: "claude", from: "investigate", rounds: 3, verify: "local" },
-    { slug: "logout", ticket: "add a logout button", kind: "claude", from: "investigate", rounds: 2, verify: "local" },
-    { slug: "OC-12", ticket: "OC-12", kind: "opencode", from: "verify", rounds: 3, verify: "env https://x.test" },
+    {
+      slug: "OC-12",
+      ticket: "OC-12",
+      kind: "claude",
+      from: "investigate",
+      rounds: 3,
+      verify: "local",
+    },
+    {
+      slug: "logout",
+      ticket: "add a logout button",
+      kind: "claude",
+      from: "investigate",
+      rounds: 2,
+      verify: "local",
+    },
+    {
+      slug: "OC-12",
+      ticket: "OC-12",
+      kind: "opencode",
+      from: "verify",
+      rounds: 3,
+      verify: "env https://x.test",
+    },
   ]);
 });
 
-test("parseArgs rejects bad input", () => {
+test("parseArgs: rejects a missing or invalid slug, unknown options, and out-of-range values", () => {
   // Arrange
-  const cases = [
+  const argvs = [
     [],
+    ["../etc"],
     ["OC-1", "--from", "ship"],
     ["OC-1", "--kind", "codex"],
     ["OC-1", "--rounds", "0"],
     ["OC-1", "--rounds"],
     ["OC-1", "--yolo"],
-    ["../etc"],
   ];
 
   // Act
-  const accepted = cases.filter((argv) => {
+  const accepted = argvs.filter((argv) => {
     try {
       parseArgs(argv);
       return true;
@@ -227,39 +276,36 @@ test("parseArgs rejects bad input", () => {
   });
 
   // Assert
-  assert.deepEqual(accepted, [], "every bad input must throw");
+  assert.deepEqual(accepted, []);
 });
 
-test("agent names fit herdr's name rule", () => {
+test("agentName: is a valid, distinct herdr name for every role, whatever the slug", () => {
   // Arrange
   const slugs = ["OC-123", "gh-7", "1-very.long.slug-for-a-very-long-feature-name"];
-  const roles = Object.keys(ROLES) as Role[];
 
   // Act
-  const names = slugs.flatMap((slug) => roles.map((role) => agentName(slug, role)));
+  const names = slugs.map((slug) => ALL_ROLES.map((role) => agentName(slug, role)));
 
   // Assert
-  assert.equal(agentName("OC-123", "dev"), "dev-oc-123");
   assert.deepEqual(
-    names.filter((name) => !/^[a-z][a-z0-9_-]{0,31}$/.test(name)),
+    names.flat().filter((name) => !/^[a-z][a-z0-9_-]{0,31}$/.test(name)),
+    [],
+  );
+  assert.deepEqual(
+    names.filter((perSlug) => new Set(perSlug).size !== ALL_ROLES.length),
     [],
   );
 });
 
-test("each role's brief is one line naming the slug, its done file, and its verdict words", () => {
+test("roleBrief: is one line naming the slug, the done file, and every verdict of the role", () => {
   // Arrange
-  const expected: Record<Role, string[]> = {
-    po: ["DONE", "STOPPED"],
-    lead: ["DONE", "STOPPED"],
-    dev: ["DONE", "STOPPED"],
-    verifier: ["PASS", "FAIL", "BLOCKED", "STOPPED"],
-    reviewer: ["CLEAN", "CHANGES", "STOPPED"],
-  };
+  const slug = "OC-9";
+  const doneFile = (role: Role) => `/w/${slug}/swarm/${role}.done`;
 
   // Act
-  const briefs = (Object.keys(expected) as Role[]).map((role) => ({
+  const briefs = ALL_ROLES.map((role) => ({
     role,
-    text: roleBrief(role, "OC-9", `/w/OC-9/swarm/${role}.done`),
+    text: roleBrief(role, slug, doneFile(role)),
   }));
 
   // Assert
@@ -268,199 +314,393 @@ test("each role's brief is one line naming the slug, its done file, and its verd
       .filter(
         ({ role, text }) =>
           text.includes("\n") ||
-          !text.includes("slug is OC-9") ||
-          !text.includes(`/w/OC-9/swarm/${role}.done`) ||
-          !expected[role].every((word) => text.includes(`${word} if `)),
+          !text.includes(slug) ||
+          !text.includes(doneFile(role)) ||
+          !Object.keys(ROLES[role].verdicts).every((word) => text.includes(word)),
       )
       .map(({ role }) => role),
     [],
   );
 });
 
-test("summary tells you what to do next and how to resume", () => {
+test("parseVerdict: the first word is the verdict and the rest of the first line the reason", () => {
   // Arrange
-  const outcomes: Outcome[] = [
-    { status: "ready", phase: "publish" },
-    { status: "blocked", phase: "verify", verdict: "BLOCKED" },
-    { status: "exhausted", phase: "inspect", verdict: "CHANGES" },
-    { status: "stopped", phase: "plan", verdict: "STOPPED" },
+  const lines = [
+    "done\n",
+    "FAIL V2, V5: login redirect loops",
+    "PASS: all 6 scenarios green\nextra notes",
+    "**CLEAN** — two nits left",
+    "  changes   ",
   ];
 
   // Act
-  const lines = outcomes.map((outcome) => summary(outcome, "OC-1"));
+  const parsed = lines.map(parseVerdict);
 
   // Assert
-  assert.match(lines[0], /run \/publish OC-1 in the dev tab/);
-  assert.match(lines[1], /swarm OC-1 --from verify$/);
-  assert.match(lines[2], /swarm OC-1 --from inspect$/);
-  assert.match(lines[3], /swarm OC-1 --from plan$/);
+  assert.deepEqual(parsed, [
+    { verdict: "DONE", reason: "" },
+    { verdict: "FAIL", reason: "V2, V5: login redirect loops" },
+    { verdict: "PASS", reason: "all 6 scenarios green" },
+    { verdict: "CLEAN", reason: "two nits left" },
+    { verdict: "CHANGES", reason: "" },
+  ]);
 });
 
-// A fake herdr: records every call; `agent wait` calls run the scripted hooks in order, so a
-// test can make the done file appear (or not) at a chosen moment.
-type Hook = (files: Map<string, string>) => void;
+test("parseVerdict: caps the reason and finds nothing in an empty or wordless file", () => {
+  // Arrange
+  const long = `FAIL ${"x".repeat(500)}`;
+  const empty = [null, "", "  \n ", "**"];
 
-const fakeHerdr = ({
+  // Act
+  const capped = parseVerdict(long);
+  const nothing = empty.map(parseVerdict);
+
+  // Assert
+  assert.equal(capped?.reason.length, 200);
+  assert.deepEqual(nothing, [null, null, null, null]);
+});
+
+test("summary: names the slug, carries the verdict and reason, and gives the command that resumes", () => {
+  // Arrange
+  const outcomes: Outcome[] = [
+    {
+      status: "blocked",
+      phase: "verify",
+      verdict: "BLOCKED",
+      reason: "no dev server",
+    },
+    {
+      status: "exhausted",
+      phase: "inspect",
+      verdict: "CHANGES",
+      reason: "2 must-fix open",
+    },
+    {
+      status: "stopped",
+      phase: "plan",
+      verdict: "STOPPED",
+      reason: "smaller scope",
+    },
+  ];
+
+  // Act
+  const texts = outcomes.map((outcome) => ({
+    outcome,
+    text: summary(outcome, "OC-1"),
+  }));
+  const ready = summary({ status: "ready", phase: "publish" }, "OC-1");
+
+  // Assert
+  assert.deepEqual(
+    texts
+      .filter(
+        ({ outcome, text }) =>
+          !text.includes(outcome.verdict ?? "") ||
+          !text.includes(outcome.reason ?? "") ||
+          !text.endsWith(`swarm OC-1 --from ${outcome.phase}`),
+      )
+      .map(({ outcome }) => outcome.status),
+    [],
+  );
+  assert.ok(ready.includes("/publish OC-1"));
+});
+
+/** One recorded herdr call. */
+type Call = string[];
+
+/**
+ * A fake herdr: records every call and answers from fixed responses. `onWait` hooks run in order
+ * on each `agent wait`, so a test decides when the role's done file appears. `startErrors` are
+ * thrown by the first `agent start` calls, in order.
+ */
+function fakeHerdr({
   onWait = [],
   agents = [],
-}: { onWait?: Hook[]; agents?: { name: string }[] } = {}) => {
-  const calls: string[] = [];
+  startErrors = [],
+}: {
+  onWait?: ((files: Map<string, string>) => void)[];
+  agents?: { name: string }[];
+  startErrors?: HerdrError[];
+} = {}) {
+  const calls: Call[] = [];
   const waits = [...onWait];
+  const errors = [...startErrors];
   const files = new Map<string, string>();
+
+  async function herdr<T>(args: string[]): Promise<T> {
+    calls.push(args);
+    const [group, verb] = args;
+    if (group === "agent" && verb === "start" && errors.length) throw errors.shift();
+    if (group === "agent" && verb === "wait") waits.shift()?.(files);
+    return respond(group, verb) as T;
+  }
+
+  function respond(group: string, verb: string): unknown {
+    if (group === "agent" && verb === "get") return { agent: { agent_status: "idle" } };
+    if (group === "agent" && verb === "list") return { agents };
+    if (group === "workspace" && verb === "list") return { workspaces: [] };
+    if (group === "workspace" && verb === "create")
+      return {
+        workspace: { workspace_id: "w9" },
+        tab: { tab_id: "w9:t1" },
+        root_pane: { pane_id: "w9:p0" },
+      };
+    if (group === "tab" && verb === "create")
+      return { root_pane: { pane_id: `w9:p${calls.length}` } };
+    return {};
+  }
+
   const deps: Deps = {
-    herdr: (args) => {
-      calls.push(args.join(" "));
-      const [group, verb] = args;
-      if (group === "agent" && verb === "wait") waits.shift()?.(files);
-      if (group === "agent" && verb === "get") return { agent: { agent_status: "idle" } };
-      if (group === "agent" && verb === "list") return { agents };
-      if (group === "workspace" && verb === "list") return { workspaces: [] };
-      if (group === "workspace" && verb === "create")
-        return {
-          workspace: { workspace_id: "w9" },
-          tab: { tab_id: "w9:t1" },
-          root_pane: { pane_id: "w9:p1" },
-        };
-      if (group === "tab" && verb === "create")
-        return { root_pane: { pane_id: `w9:p${calls.length}` } };
-      return {};
-    },
+    herdr,
     files: {
-      read: (file) => files.get(file) ?? null,
-      remove: (file) => void files.delete(file),
-      mkdir: () => {},
+      async read(file) {
+        return files.get(file) ?? null;
+      },
+      async remove(file) {
+        files.delete(file);
+      },
+      async mkdir() {},
     },
-    sleep: () => {},
-    log: () => {},
+    async sleep() {},
+    log() {},
   };
   return { calls, files, deps };
-};
+}
 
-const context = (kind: Kind = "claude") => ({
-  slug: "OC-1",
-  repo: "/repo",
-  workDir: "/w",
-  kind,
-});
+const DONE_DIR = "/w/OC-1/swarm";
 
-// The brief is long; tests check its position, not its text.
-const brief = (call: string) => call.includes("You are the ");
+function conductorFor(
+  herdr: ReturnType<typeof fakeHerdr>,
+  kind: Kind = "claude",
+  env?: Record<string, string>,
+) {
+  return createHerdrConductor(
+    { slug: "OC-1", repo: "/repo", workDir: "/w", kind, env },
+    herdr.deps,
+  );
+}
 
-test("a step briefs the role, runs the command, and returns the verdict it writes", () => {
+/** The texts submitted to one agent, in order. */
+function promptsTo(calls: Call[], name: string): string[] {
+  return calls
+    .filter(([group, verb, target]) => group === "agent" && verb === "prompt" && target === name)
+    .map(([, , , text]) => text);
+}
+
+/** The calls of one herdr command group and verb. */
+function callsOf(calls: Call[], group: string, verb: string): Call[] {
+  return calls.filter(([g, v]) => g === group && v === verb);
+}
+
+test("step: resolves with the verdict and reason the role writes", async () => {
   // Arrange
   const herdr = fakeHerdr({
-    onWait: [(files) => files.set("/w/OC-1/swarm/dev.done", "done\n")],
+    onWait: [(files) => files.set(`${DONE_DIR}/dev.done`, "done: 3 units, tests green\n")],
   });
-  const rt = createHerdrRuntime(context(), herdr.deps);
 
   // Act
-  const verdict = rt.step("dev", "/implement OC-1");
+  const result = await conductorFor(herdr).step("dev", "/implement OC-1");
 
   // Assert
-  assert.equal(verdict, "DONE");
-  assert.equal(brief(herdr.calls[1]), true);
-  assert.deepEqual(herdr.calls.filter((call) => !brief(call)), [
-    "agent prompt dev-oc-1 /clear",
-    "agent prompt dev-oc-1 /implement OC-1 --wait",
-    "agent wait dev-oc-1",
+  assert.deepEqual(result, { verdict: "DONE", reason: "3 units, tests green" });
+});
+
+test("step: a fresh role gets a new session, then its brief, then the command", async () => {
+  // Arrange
+  const claude = fakeHerdr({
+    onWait: [(files) => files.set(`${DONE_DIR}/dev.done`, "DONE")],
+  });
+  const opencode = fakeHerdr({
+    onWait: [(files) => files.set(`${DONE_DIR}/dev.done`, "DONE")],
+  });
+  const name = agentName("OC-1", "dev");
+
+  // Act
+  await conductorFor(claude, "claude").step("dev", "/implement OC-1");
+  await conductorFor(opencode, "opencode").step("dev", "/implement OC-1");
+
+  // Assert
+  assert.deepEqual(promptsTo(claude.calls, name), [
+    KINDS.claude.newSession,
+    roleBrief("dev", "OC-1", `${DONE_DIR}/dev.done`),
+    "/implement OC-1",
+  ]);
+  assert.deepEqual(promptsTo(opencode.calls, name), [
+    KINDS.opencode.newSession,
+    roleBrief("dev", "OC-1", `${DONE_DIR}/dev.done`),
+    "/implement OC-1",
   ]);
 });
 
-test("OpenCode roles start a new session with /new", () => {
+test("step: the verifier keeps its session across rounds", async () => {
   // Arrange
   const herdr = fakeHerdr({
-    onWait: [(files) => files.set("/w/OC-1/swarm/reviewer.done", "CLEAN")],
+    onWait: [(files) => files.set(`${DONE_DIR}/verifier.done`, "PASS")],
   });
-  const rt = createHerdrRuntime(context("opencode"), herdr.deps);
 
   // Act
-  rt.step("reviewer", "/inspect");
+  await conductorFor(herdr).step("verifier", "/verify local OC-1");
 
   // Assert
-  assert.equal(herdr.calls[0], "agent prompt reviewer-oc-1 /new");
-});
-
-test("a step that settles without a verdict notifies you and waits for your answer", () => {
-  // Arrange — first settle: the agent asked a question; after you answer it finishes.
-  const herdr = fakeHerdr({
-    onWait: [
-      () => {},
-      () => {},
-      (files) => files.set("/w/OC-1/swarm/verifier.done", "PASS"),
-    ],
-  });
-  const rt = createHerdrRuntime(context(), herdr.deps);
-
-  // Act
-  const verdict = rt.step("verifier", "/verify local OC-1");
-
-  // Assert
-  assert.equal(verdict, "PASS");
-  assert.deepEqual(herdr.calls.filter((call) => !brief(call)), [
-    "agent prompt verifier-oc-1 /verify local OC-1 --wait",
-    "agent wait verifier-oc-1",
-    "agent get verifier-oc-1",
-    "notification show verifier-oc-1 needs you --body Answer it in the verifier tab. --sound request",
-    "agent wait verifier-oc-1 --until working",
-    "agent wait verifier-oc-1",
+  assert.deepEqual(promptsTo(herdr.calls, agentName("OC-1", "verifier")), [
+    roleBrief("verifier", "OC-1", `${DONE_DIR}/verifier.done`),
+    "/verify local OC-1",
   ]);
 });
 
-test("a step clears a stale verdict before it prompts", () => {
-  // Arrange — a kept stale file would end the step at the first settle with CHANGES.
+test("step: a role that settles without a verdict calls the user once and waits for the answer", async () => {
+  // Arrange — settles asking a question; the user answers; then it writes its verdict.
   const herdr = fakeHerdr({
-    onWait: [
-      () => {},
-      () => {},
-      (files) => files.set("/w/OC-1/swarm/reviewer.done", "CLEAN"),
-    ],
+    onWait: [() => {}, () => {}, (files) => files.set(`${DONE_DIR}/verifier.done`, "PASS")],
   });
-  herdr.files.set("/w/OC-1/swarm/reviewer.done", "CHANGES");
-  const rt = createHerdrRuntime(context(), herdr.deps);
 
   // Act
-  const verdict = rt.step("reviewer", "/inspect");
+  const result = await conductorFor(herdr).step("verifier", "/verify local OC-1");
 
   // Assert
-  assert.equal(verdict, "CLEAN");
+  assert.equal(result.verdict, "PASS");
+  assert.equal(callsOf(herdr.calls, "notification", "show").length, 1);
 });
 
-test("setup opens one workspace with a tab and a session per role, of the chosen kind", () => {
+test("step: a verdict left from an earlier run is not mistaken for this one", async () => {
+  // Arrange
+  const herdr = fakeHerdr({
+    onWait: [() => {}, () => {}, (files) => files.set(`${DONE_DIR}/reviewer.done`, "CLEAN")],
+  });
+  herdr.files.set(`${DONE_DIR}/reviewer.done`, "CHANGES");
+
+  // Act
+  const result = await conductorFor(herdr).step("reviewer", "/inspect");
+
+  // Assert
+  assert.equal(result.verdict, "CLEAN");
+});
+
+test("setup: opens the slug's workspace and starts one agent of the chosen kind per role", async () => {
   // Arrange
   const claude = fakeHerdr();
   const opencode = fakeHerdr();
 
   // Act
-  createHerdrRuntime(context("claude"), claude.deps).setup();
-  createHerdrRuntime(context("opencode"), opencode.deps).setup();
+  await conductorFor(claude, "claude").setup();
+  await conductorFor(opencode, "opencode").setup();
 
   // Assert
-  const starts = (calls: string[]) => calls.filter((call) => call.startsWith("agent start"));
-  assert.ok(claude.calls.includes("workspace create --cwd /repo --label swarm OC-1 --no-focus"));
+  const started = (calls: Call[]) => callsOf(calls, "agent", "start").map(([, , name]) => name);
+  const kinds = (calls: Call[]) =>
+    callsOf(calls, "agent", "start").map((call) => call[call.indexOf("--kind") + 1]);
+  assert.equal(callsOf(claude.calls, "workspace", "create").length, 1);
   assert.deepEqual(
-    starts(claude.calls).map((call) => call.split(" ")[2]),
-    ["po-oc-1", "lead-oc-1", "dev-oc-1", "verifier-oc-1", "reviewer-oc-1"],
+    started(claude.calls),
+    ALL_ROLES.map((role) => agentName("OC-1", role)),
   );
   assert.deepEqual(
-    starts(claude.calls).filter((call) => !/--kind claude .* -- -n \S+$/.test(call)),
-    [],
+    kinds(claude.calls),
+    ALL_ROLES.map(() => "claude"),
   );
   assert.deepEqual(
-    starts(opencode.calls).filter((call) => !/--kind opencode .* --$/.test(call)),
-    [],
+    kinds(opencode.calls),
+    ALL_ROLES.map(() => "opencode"),
   );
 });
 
-test("setup reuses the sessions that are still running", () => {
+test("setup: reuses the agents that are still running", async () => {
   // Arrange
   const herdr = fakeHerdr({
-    agents: (Object.keys(ROLES) as Role[]).map((role) => ({ name: agentName("OC-1", role) })),
+    agents: ALL_ROLES.map((role) => ({ name: agentName("OC-1", role) })),
   });
-  const rt = createHerdrRuntime(context(), herdr.deps);
 
   // Act
-  rt.setup();
+  await conductorFor(herdr).setup();
 
   // Assert
-  assert.deepEqual(herdr.calls, ["agent list"]);
+  assert.deepEqual(callsOf(herdr.calls, "agent", "start"), []);
+  assert.deepEqual(callsOf(herdr.calls, "workspace", "create"), []);
+});
+
+test("setup: retries a start that fails while the tab's shell gets ready", async () => {
+  // Arrange
+  const herdr = fakeHerdr({
+    startErrors: [new HerdrError("pane_not_ready", "shell busy")],
+  });
+
+  // Act
+  await conductorFor(herdr).setup();
+
+  // Assert
+  assert.equal(callsOf(herdr.calls, "agent", "start").length, ALL_ROLES.length + 1);
+});
+
+test("setup: an agent stopped at startup calls the user instead of failing", async () => {
+  // Arrange
+  const herdr = fakeHerdr({
+    startErrors: [new HerdrError("agent_not_ready", "trust prompt")],
+  });
+
+  // Act
+  await conductorFor(herdr).setup();
+
+  // Assert
+  assert.equal(callsOf(herdr.calls, "notification", "show").length, 1);
+  assert.equal(callsOf(herdr.calls, "agent", "start").length, ALL_ROLES.length);
+});
+
+test("setup: a name already taken by another agent is an error", async () => {
+  // Arrange
+  const herdr = fakeHerdr({
+    startErrors: [new HerdrError("agent_name_taken", "po-oc-1")],
+  });
+
+  // Act
+  const setup = conductorFor(herdr).setup();
+
+  // Assert
+  await assert.rejects(setup, HerdrError);
+});
+
+test("inheritedEnv: keeps only the inherited variables that are set", () => {
+  // Arrange
+  const [name] = INHERITED_ENV;
+  const environments = [
+    { [name]: "/home/me/.claude-other", HOME: "/home/me", PATH: "/usr/bin" },
+    { HOME: "/home/me" },
+    { [name]: "" },
+  ];
+
+  // Act
+  const inherited = environments.map(inheritedEnv);
+
+  // Assert
+  assert.deepEqual(inherited, [{ [name]: "/home/me/.claude-other" }, {}, {}]);
+});
+
+/** The `--env` values of one herdr call. */
+function envOf(call: Call): string[] {
+  return call.flatMap((arg, index) => (call[index - 1] === "--env" ? [arg] : []));
+}
+
+test("setup: every tab and workspace it opens gets the inherited variables, and only those", async () => {
+  // Arrange
+  const [name] = INHERITED_ENV;
+  const withEnv = fakeHerdr();
+  const withoutEnv = fakeHerdr();
+
+  // Act
+  await conductorFor(withEnv, "claude", { [name]: "/home/me/.claude-other" }).setup();
+  await conductorFor(withoutEnv, "claude").setup();
+
+  // Assert
+  const opened = (calls: Call[]) => [
+    ...callsOf(calls, "workspace", "create"),
+    ...callsOf(calls, "tab", "create"),
+  ];
+  assert.equal(opened(withEnv.calls).length, ALL_ROLES.length);
+  assert.deepEqual(
+    opened(withEnv.calls).map(envOf),
+    ALL_ROLES.map(() => [`${name}=/home/me/.claude-other`]),
+  );
+  assert.deepEqual(
+    opened(withoutEnv.calls).map(envOf),
+    ALL_ROLES.map(() => []),
+  );
 });

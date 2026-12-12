@@ -6,8 +6,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "format": "prettier --write \"**/*.md\"",
-    "format:check": "prettier --check \"**/*.md\"",
+    "format": "prettier --write \"**/*.{md,ts}\"",
+    "format:check": "prettier --check \"**/*.{md,ts}\"",
     "test": "node --test",
     "prepare": "git config core.hooksPath .githooks",
     "check:skills": "for skill in skills/*/; do uvx --from skills-ref agentskills validate \"$skill\" || exit 1; done"
