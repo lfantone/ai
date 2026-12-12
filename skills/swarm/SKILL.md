@@ -31,8 +31,9 @@ when the user runs OpenCode), `--verify` to `local`, `--rounds` to 3.
 - Pipeline: `/investigate` (po) → `/plan` (lead) → `/implement` (dev) → `/verify` (verifier,
   FAIL → `/implement` → again) → `/inspect` (reviewer, request-changes → `/implement` → again).
 - Before each command a role gets a one-line brief: its role, the slug, and, when the command
-  is completely done, one verdict word in `<work dir>/swarm/<role>.done` (`DONE`,
-  `PASS`/`FAIL`/`BLOCKED`, `CLEAN`/`CHANGES`, or `STOPPED`).
+  is completely done, one line in `<work dir>/swarm/<role>.done`: a verdict word (`DONE`,
+  `PASS`/`FAIL`/`BLOCKED`, `CLEAN`/`CHANGES`, or `STOPPED`), then a short reason. The conductor
+  decides on the word only; the reason goes to its log and its final notification.
 - A role that settles without that file is waiting for the user: the commands' HARD STOPs
   (ticket and plan approval, the verify environment) and permission prompts land there.
 - Every role but the verifier starts a new session before each command (`/clear` in Claude
@@ -45,6 +46,9 @@ when the user runs OpenCode), `--verify` to `local`, `--rounds` to 3.
 
 ## Gotchas
 
+- New herdr tabs don't inherit the starter's environment. The conductor passes
+  `CLAUDE_CONFIG_DIR` to every tab it opens, so the roles run on the Claude Code account that
+  started the swarm.
 - The first session in a folder the agent doesn't trust yet stops at its trust prompt; the
   conductor notifies and waits for the user's answer.
 - OpenCode asks before writing outside the project: allow `~/.agents/work/**`
