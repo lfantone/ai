@@ -12,6 +12,8 @@
     "check:skills": "for skill in skills/*/; do uvx --from skills-ref agentskills validate \"$skill\" || exit 1; done"
   },
   "devDependencies": {
+    "@commitlint/cli": "^21.3.0",
+    "@commitlint/config-conventional": "^21.3.0",
     "js-yaml": "^5.2.1",
     "prettier": "^3.6.2"
   }

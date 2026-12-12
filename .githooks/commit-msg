@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Commit-msg gate: the message must follow Conventional Commits (rules in .commitlintrc.json).
+set -euo pipefail
+
+commitlint="$(git rev-parse --show-toplevel)/node_modules/.bin/commitlint"
+
+if [ ! -x "$commitlint" ]; then
+  echo "commit-msg: commitlint not installed; run 'npm install' to check commit messages. Skipping." >&2
+  exit 0
+fi
+
+exec "$commitlint" --edit "$1"
