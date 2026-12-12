@@ -207,7 +207,10 @@ workflow.
 
 ## Writing tests
 
-Tests live in `tests/*.test.mjs` and run on the Node built-in test runner. Two hard rules:
+Tests live in `tests/*.test.mjs` (or `.test.ts` for TypeScript under test) and run on the Node
+built-in test runner. Bundled scripts may be TypeScript (`.ts`), which Node runs natively with no
+build or `tsc`: erasable syntax only (no `enum`, `namespace`, or parameter properties), and
+relative imports keep their `.ts` extension. Two hard rules:
 
 - **Arrange–Act–Assert.** Each test has three visible phases in order: **Arrange** the
   inputs/fixtures, **Act** to produce the result under test, **Assert** on it. Mark them

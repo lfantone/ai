@@ -4,6 +4,7 @@
   "description": "A personal collection of AI agents and skills.",
   "license": "MIT",
   "private": true,
+  "type": "module",
   "scripts": {
     "format": "prettier --write \"**/*.md\"",
     "format:check": "prettier --check \"**/*.md\"",
