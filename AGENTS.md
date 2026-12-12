@@ -198,10 +198,12 @@ uvx --from skills-ref agentskills validate ./skills/<skill-name>   # one skill
 npm test                                                            # catalog invariants + budgets
 npm run format:check                                                # Prettier
 npm run check:skills                                                # every skill
+npm audit --audit-level=moderate                                    # known vulnerabilities
 ```
 
-The `Health check` workflow (`.github/workflows/health-check.yml`) runs the last three on every
-pull request, and on `main` as the first job of the `Release` workflow.
+The `Health check` workflow (`.github/workflows/health-check.yml`) runs the last four, plus
+`npm audit signatures`, on every pull request, and on `main` as the first job of the `Release`
+workflow.
 
 ## Writing tests
 
@@ -263,3 +265,5 @@ Every push to `main` runs the `Release` workflow: the health check, then semanti
 (`.releaserc.json`, `conventionalcommits` preset). `feat` → minor, `fix` and `perf` → patch, a `!`
 or a `BREAKING CHANGE:` footer → major; other types release nothing. A release is a `vX.Y.Z` tag
 and a GitHub Release with generated notes: nothing is committed back or published to npm.
+semantic-release runs through `npx` at the versions pinned in `release.yml`, not as a dev
+dependency: its bundled npm would fail the audit, and only the release job needs it.
