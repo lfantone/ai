@@ -42,7 +42,25 @@ interface RoleSpec {
 interface KindSpec {
   newSession: string;
   nameFlag?: string;
+  launch(choice: ModelChoice): Launch;
 }
+
+/** How a role's agent starts: native CLI arguments, and variables its tab must have. */
+export interface Launch {
+  args: string[];
+  env: Record<string, string>;
+}
+
+export const EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
+export type Effort = (typeof EFFORTS)[number];
+
+/** A role's model: a tier (`haiku`, `sonnet`, `opus`) or a full model id, and its effort. */
+export interface ModelChoice {
+  model: string;
+  effort: Effort;
+}
+
+export type Models = Record<Role, ModelChoice>;
 
 /**
  * The role that runs a phase, the verdict that ends it, and the verdict that sends it back to the
@@ -61,6 +79,7 @@ export interface Options {
   from: Phase;
   rounds: number;
   verify: string;
+  models: Models;
 }
 
 export interface Verdict {
@@ -106,11 +125,13 @@ export interface Context {
   workDir: string;
   kind: Kind;
   env?: Record<string, string>;
+  models?: Models;
 }
 
 interface Session extends Context, Deps {
   swarmDir: string;
   env: Record<string, string>;
+  models: Models;
 }
 
 interface AgentList {
@@ -167,9 +188,44 @@ export const ROLES: Record<Role, RoleSpec> = {
   },
 };
 
+/** The model each role starts with, unless `--model` or `--effort` says otherwise. */
+export const ROLE_MODELS: Models = {
+  po: { model: "opus", effort: "high" },
+  lead: { model: "opus", effort: "high" },
+  dev: { model: "sonnet", effort: "medium" },
+  verifier: { model: "sonnet", effort: "medium" },
+  reviewer: { model: "opus", effort: "medium" },
+};
+
+/** OpenCode model ids for the tiers: the GitHub Copilot ids the catalog installs by default. */
+export const OPENCODE_MODELS: Record<string, string> = {
+  haiku: "github-copilot/claude-haiku-5.5",
+  sonnet: "github-copilot/claude-sonnet-5.5",
+  opus: "github-copilot/claude-opus-5.5",
+};
+
+/** Claude Code takes the model and effort as flags. */
+function claudeLaunch({ model, effort }: ModelChoice): Launch {
+  return { args: ["--model", model, "--effort", effort], env: {} };
+}
+
+/**
+ * OpenCode's TUI has no model flag. A standalone server reads `OPENCODE_CONFIG_CONTENT` from its
+ * tab and layers it over the global config; the shared background service would ignore it.
+ */
+function opencodeLaunch(choice: ModelChoice): Launch {
+  const config = JSON.stringify({ model: opencodeModel(choice) });
+  return { args: ["--standalone"], env: { OPENCODE_CONFIG_CONTENT: config } };
+}
+
+/** The OpenCode model id with the effort as its variant: `github-copilot/claude-opus-5.5#high`. */
+export function opencodeModel({ model, effort }: ModelChoice): string {
+  return `${OPENCODE_MODELS[model] ?? model}#${effort}`;
+}
+
 export const KINDS: Record<Kind, KindSpec> = {
-  claude: { newSession: "/clear", nameFlag: "-n" },
-  opencode: { newSession: "/new" },
+  claude: { newSession: "/clear", nameFlag: "-n", launch: claudeLaunch },
+  opencode: { newSession: "/new", launch: opencodeLaunch },
 };
 
 export const STAGES: Record<Phase, Stage> = {
@@ -180,8 +236,10 @@ export const STAGES: Record<Phase, Stage> = {
   inspect: { role: "reviewer", pass: "CLEAN", retry: "CHANGES" },
 };
 
-export const USAGE =
-  "usage: swarm <slug> [ticket] [--kind claude|opencode] [--from investigate|plan|implement|verify|inspect] [--rounds <n>] [--verify <target>]";
+export const USAGE = [
+  "usage: swarm <slug> [ticket] [--kind claude|opencode] [--from <phase>] [--rounds <n>]",
+  "             [--verify <target>] [--model <role>=<model>]... [--effort <role>=<level>]...",
+].join("\n");
 
 const SLUG_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const NAME_MAX = 32;
@@ -213,6 +271,49 @@ function isKind(value: string): value is Kind {
   return Object.hasOwn(KINDS, value);
 }
 
+/** Tells whether `value` names a role. */
+function isRole(value: string): value is Role {
+  return Object.hasOwn(ROLES, value);
+}
+
+/** Tells whether `value` is an effort level. */
+function isEffort(value: string): value is Effort {
+  return (EFFORTS as readonly string[]).includes(value);
+}
+
+/**
+ * Splits `role=value` assignments from a repeated option.
+ * @throws when an assignment has no `=`, an unknown role, or an empty value.
+ */
+function parseAssignments(flag: string, assignments: string[] = []): [Role, string][] {
+  return assignments.map(function parseAssignment(assignment): [Role, string] {
+    const [role = "", value = ""] = assignment.split(/=(.*)/);
+    assert.ok(
+      isRole(role),
+      `${flag} ${assignment}: the role must be one of ${Object.keys(ROLES).join(", ")}`,
+    );
+    assert.ok(value, `${flag} ${assignment}: give a value after =`);
+    return [role, value];
+  });
+}
+
+/** The default models with `--model` and `--effort` applied on top. */
+function modelsFrom(models: string[] = [], efforts: string[] = []): Models {
+  const withModels = parseAssignments("--model", models).reduce(function setModel(
+    acc,
+    [role, model],
+  ): Models {
+    return { ...acc, [role]: { ...acc[role], model } };
+  }, ROLE_MODELS);
+  return parseAssignments("--effort", efforts).reduce(function setEffort(
+    acc,
+    [role, effort],
+  ): Models {
+    assert.ok(isEffort(effort), `--effort ${role}=${effort}: use one of ${EFFORTS.join(", ")}`);
+    return { ...acc, [role]: { ...acc[role], effort } };
+  }, withModels);
+}
+
 /** Tells whether `value` names a pipeline phase. */
 function isPhase(value: string): value is Phase {
   return (PHASES as readonly string[]).includes(value);
@@ -232,6 +333,8 @@ export function parseArgs(argv: string[]): Options {
       from: { type: "string", default: "investigate" },
       rounds: { type: "string", default: "3" },
       verify: { type: "string", default: "local" },
+      model: { type: "string", multiple: true },
+      effort: { type: "string", multiple: true },
     },
   });
   const [slug, ...ticket] = positionals;
@@ -248,6 +351,7 @@ export function parseArgs(argv: string[]): Options {
     from: values.from,
     rounds,
     verify: values.verify,
+    models: modelsFrom(values.model, values.effort),
   };
 }
 
@@ -255,6 +359,14 @@ export function parseArgs(argv: string[]): Options {
 export function agentName(slug: string, role: Role): string {
   const safeSlug = slug.toLowerCase().replaceAll(/[^a-z0-9_-]/g, "-");
   return `${role}-${safeSlug}`.slice(0, NAME_MAX);
+}
+
+/**
+ * The herdr workspace name for a run: the repository, then the slug (`paxis-zero | issue-197`).
+ * The repository is the work root's folder, the main checkout's name, so worktrees share it.
+ */
+export function workspaceLabel(workDir: string, slug: string): string {
+  return `${basename(workDir)} | ${slug}`;
 }
 
 /** The workflow command a phase sends to its role. */
@@ -454,10 +566,26 @@ function doneFile({ swarmDir }: Session, role: Role): string {
   return join(swarmDir, `${role}.done`);
 }
 
-/** The native arguments that start an agent of `kind` under `name`. */
-function agentArgs(kind: Kind, name: string): string[] {
-  const { nameFlag } = KINDS[kind];
-  return nameFlag ? [nameFlag, name] : [];
+/** How a role's agent starts in this session: its kind's arguments and tab variables for its model. */
+function launchFor(session: Session, role: Role): Launch {
+  return KINDS[session.kind].launch(session.models[role]);
+}
+
+/** The native arguments that start a role's agent: its session name, model, and effort. */
+function agentArgs(session: Session, role: Role): string[] {
+  const { nameFlag } = KINDS[session.kind];
+  const name = agentName(session.slug, role);
+  return [...(nameFlag ? [nameFlag, name] : []), ...launchFor(session, role).args];
+}
+
+/** The variables a role's tab gets: the inherited ones, then those its launch needs. */
+function tabEnv(session: Session, role: Role): Record<string, string> {
+  return { ...session.env, ...launchFor(session, role).env };
+}
+
+/** A model choice for the log: `opus · high`. */
+function describeChoice({ model, effort }: ModelChoice): string {
+  return `${model} · ${effort}`;
 }
 
 /** One herdr flag: `["--cwd", "/repo"]`, or `["--no-focus"]` for a `true` switch. */
@@ -541,7 +669,7 @@ async function startAgent(session: Session, role: Role, pane: string, attempt = 
       name,
       ...flags({ kind: session.kind, pane, timeout: START_TIMEOUT_MS }),
       "--",
-      ...agentArgs(session.kind, name),
+      ...agentArgs(session, role),
     ]);
   } catch (error) {
     if (isHerdrError(error, "agent_not_ready")) {
@@ -566,7 +694,7 @@ async function openTabs(
     "tab",
     "create",
     ...flags({ workspace, cwd: session.repo, label: role, noFocus: true }),
-    ...envFlags(session.env),
+    ...envFlags(tabEnv(session, role)),
   ]);
   return [tab.root_pane.pane_id, ...(await openTabs(session, workspace, rest))];
 }
@@ -576,7 +704,8 @@ async function openTabs(
  * first tab goes to the first role.
  */
 async function openPanes(session: Session, roles: Role[]): Promise<string[]> {
-  const label = `swarm ${session.slug}`;
+  const label = workspaceLabel(session.workDir, session.slug);
+  const [first, ...rest] = roles;
   const { workspaces = [] } = await session.herdr<WorkspaceList>(["workspace", "list"]);
   const existing = workspaces.find(function hasLabel(ws) {
     return ws.label === label;
@@ -586,9 +715,8 @@ async function openPanes(session: Session, roles: Role[]): Promise<string[]> {
     "workspace",
     "create",
     ...flags({ cwd: session.repo, label, noFocus: true }),
-    ...envFlags(session.env),
+    ...envFlags(tabEnv(session, first)),
   ]);
-  const [first, ...rest] = roles;
   await session.herdr(["tab", "rename", created.tab.tab_id, first]);
   return [
     created.root_pane.pane_id,
@@ -616,7 +744,9 @@ async function startAgents(
   [pane, ...panes]: string[],
 ): Promise<void> {
   if (!role) return;
-  session.log(`starting ${agentName(session.slug, role)} (${session.kind})`);
+  session.log(
+    `starting ${agentName(session.slug, role)} (${session.kind}, ${describeChoice(session.models[role])})`,
+  );
   await startAgent(session, role, pane);
   await startAgents(session, roles, panes);
 }
@@ -625,6 +755,11 @@ async function startAgents(
 async function setup(session: Session): Promise<void> {
   await session.files.mkdir(session.swarmDir);
   const roles = await missingRoles(session);
+  const running = (Object.keys(ROLES) as Role[]).filter(function isRunning(role) {
+    return !roles.includes(role);
+  });
+  if (running.length)
+    session.log(`reusing ${running.join(", ")}: they keep their model and account`);
   if (roles.length === 0) return;
   await startAgents(session, roles, await openPanes(session, roles));
 }
@@ -680,6 +815,7 @@ export function createHerdrConductor(context: Context, deps: Partial<Deps> = {})
     ...context,
     swarmDir: join(context.workDir, context.slug, "swarm"),
     env: context.env ?? {},
+    models: context.models ?? ROLE_MODELS,
   };
   return {
     setup() {
@@ -757,14 +893,19 @@ async function main(argv: string[]): Promise<number> {
     workDir,
     kind: options.kind,
     env,
+    models: options.models,
   });
-  if (Object.keys(env).length) conductor.log(`roles inherit ${describeEnv(env)}`);
+  conductor.log(
+    Object.keys(env).length
+      ? `roles inherit ${describeEnv(env)}`
+      : "roles use the default Claude Code config (CLAUDE_CONFIG_DIR is not set)",
+  );
   try {
     await conductor.setup();
     const outcome = await runPipeline(options, conductor);
     const message = summary(outcome, options.slug);
     conductor.log(message);
-    await conductor.notify(`swarm ${options.slug}: ${outcome.status}`, message);
+    await conductor.notify(`${workspaceLabel(workDir, options.slug)}: ${outcome.status}`, message);
     return outcome.status === "ready" ? 0 : 1;
   } catch (error) {
     conductor.log(`failed: ${(error as Error).message}`);
