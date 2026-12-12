@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { dirname, join } from "node:path";
 import test from "node:test";
 
 import {
@@ -24,6 +25,8 @@ import {
   ROLE_MODELS,
   ROLES,
   roleBrief,
+  SUBTASKS_FILE,
+  splitSummary,
   runPipeline,
   STAGES,
   summary,
@@ -240,6 +243,7 @@ test("parseArgs: turns the command line into options, with defaults", () => {
       rounds: 3,
       verify: "local",
       models: ROLE_MODELS,
+      parallel: 3,
     },
     {
       slug: "logout",
@@ -249,6 +253,7 @@ test("parseArgs: turns the command line into options, with defaults", () => {
       rounds: 2,
       verify: "local",
       models: ROLE_MODELS,
+      parallel: 3,
     },
     {
       slug: "OC-12",
@@ -258,6 +263,7 @@ test("parseArgs: turns the command line into options, with defaults", () => {
       rounds: 3,
       verify: "env https://x.test",
       models: ROLE_MODELS,
+      parallel: 3,
     },
   ]);
 });
@@ -272,6 +278,7 @@ test("parseArgs: rejects a missing or invalid slug, unknown options, and out-of-
     ["OC-1", "--rounds", "0"],
     ["OC-1", "--rounds"],
     ["OC-1", "--yolo"],
+    ["OC-1", "--parallel", "0"],
     ["OC-1", "--model", "boss=opus"],
     ["OC-1", "--model", "verifier"],
     ["OC-1", "--model", "verifier="],
@@ -436,6 +443,8 @@ function fakeHerdr({
   startErrors?: HerdrError[];
 } = {}) {
   const calls: Call[] = [];
+  const started: { name: string }[] = [];
+  const workspaces: { label: string; workspace_id: string }[] = [];
   const waits = [...onWait];
   const errors = [...startErrors];
   const files = new Map<string, string>();
@@ -444,14 +453,17 @@ function fakeHerdr({
     calls.push(args);
     const [group, verb] = args;
     if (group === "agent" && verb === "start" && errors.length) throw errors.shift();
+    if (group === "agent" && verb === "start") started.push({ name: args[2] as string });
     if (group === "agent" && verb === "wait") waits.shift()?.(files);
+    if (group === "workspace" && verb === "create")
+      workspaces.push({ label: valueAfter(args, "--label") ?? "", workspace_id: "w9" });
     return respond(group, verb) as T;
   }
 
   function respond(group: string, verb: string): unknown {
     if (group === "agent" && verb === "get") return { agent: { agent_status: "idle" } };
-    if (group === "agent" && verb === "list") return { agents };
-    if (group === "workspace" && verb === "list") return { workspaces: [] };
+    if (group === "agent" && verb === "list") return { agents: [...agents, ...started] };
+    if (group === "workspace" && verb === "list") return { workspaces };
     if (group === "workspace" && verb === "create")
       return {
         workspace: { workspace_id: "w9" },
@@ -490,6 +502,14 @@ function conductorFor(
   return createHerdrConductor(
     { slug: "OC-1", repo: "/repo", workDir: "/w", kind, env },
     herdr.deps,
+  );
+}
+
+/** Starts every role's agent, one after the other, as the pipeline would on their first commands. */
+function startAll(conductor: ReturnType<typeof conductorFor>): Promise<void> {
+  return ALL_ROLES.reduce(
+    (chain, role) => chain.then(() => conductor.ensure(role)),
+    Promise.resolve(),
   );
 }
 
@@ -595,8 +615,8 @@ test("setup: opens the slug's workspace and starts one agent of the chosen kind 
   const opencode = fakeHerdr();
 
   // Act
-  await conductorFor(claude, "claude").setup();
-  await conductorFor(opencode, "opencode").setup();
+  await startAll(conductorFor(claude, "claude"));
+  await startAll(conductorFor(opencode, "opencode"));
 
   // Assert
   const started = (calls: Call[]) => callsOf(calls, "agent", "start").map(([, , name]) => name);
@@ -624,7 +644,7 @@ test("setup: reuses the agents that are still running", async () => {
   });
 
   // Act
-  await conductorFor(herdr).setup();
+  await startAll(conductorFor(herdr));
 
   // Assert
   assert.deepEqual(callsOf(herdr.calls, "agent", "start"), []);
@@ -638,7 +658,7 @@ test("setup: retries a start that fails while the tab's shell gets ready", async
   });
 
   // Act
-  await conductorFor(herdr).setup();
+  await startAll(conductorFor(herdr));
 
   // Assert
   assert.equal(callsOf(herdr.calls, "agent", "start").length, ALL_ROLES.length + 1);
@@ -651,7 +671,7 @@ test("setup: an agent stopped at startup calls the user instead of failing", asy
   });
 
   // Act
-  await conductorFor(herdr).setup();
+  await startAll(conductorFor(herdr));
 
   // Assert
   assert.equal(callsOf(herdr.calls, "notification", "show").length, 1);
@@ -665,7 +685,7 @@ test("setup: a name already taken by another agent is an error", async () => {
   });
 
   // Act
-  const setup = conductorFor(herdr).setup();
+  const setup = conductorFor(herdr).ensure("po");
 
   // Assert
   await assert.rejects(setup, HerdrError);
@@ -699,8 +719,8 @@ test("setup: every tab and workspace it opens gets the inherited variables, and 
   const withoutEnv = fakeHerdr();
 
   // Act
-  await conductorFor(withEnv, "claude", { [name]: "/home/me/.claude-other" }).setup();
-  await conductorFor(withoutEnv, "claude").setup();
+  await startAll(conductorFor(withEnv, "claude", { [name]: "/home/me/.claude-other" }));
+  await startAll(conductorFor(withoutEnv, "claude"));
 
   // Assert
   const opened = (calls: Call[]) => [
@@ -781,7 +801,7 @@ test("setup: Claude Code roles start with their model and effort", async () => {
   const herdr = fakeHerdr();
 
   // Act
-  await conductorFor(herdr, "claude").setup();
+  await startAll(conductorFor(herdr, "claude"));
 
   // Assert
   const starts = callsOf(herdr.calls, "agent", "start");
@@ -800,7 +820,7 @@ test("setup: OpenCode roles run standalone, with their model in their tab's conf
   const inherited = { CLAUDE_CONFIG_DIR: "/home/me/.claude-other" };
 
   // Act
-  await conductorFor(herdr, "opencode", inherited).setup();
+  await startAll(conductorFor(herdr, "opencode", inherited));
 
   // Assert
   const opened = [
@@ -846,8 +866,8 @@ test("setup: opens the workspace under the run's label and reuses one that has i
   existing.deps.herdr = withWorkspace(existing.deps.herdr, { label, workspace_id: "w5" });
 
   // Act
-  await conductorFor(fresh).setup();
-  await conductorFor(existing).setup();
+  await startAll(conductorFor(fresh));
+  await startAll(conductorFor(existing));
 
   // Assert
   assert.deepEqual(
@@ -872,3 +892,125 @@ function withWorkspace(
     return (group === "workspace" && verb === "list" ? { workspaces: [workspace] } : response) as T;
   };
 }
+
+test("runPipeline: a lead that splits the work ends the run at plan, ready for sub-issues", async () => {
+  // Arrange
+  const { conductor, steps } = scriptedConductor({
+    [STAGES.plan.role]: [`${STAGES.plan.split} issue-200 to issue-203 filed`],
+  });
+
+  // Act
+  const outcome = await runPipeline(OPTIONS, conductor);
+
+  // Assert
+  assert.deepEqual(outcome, {
+    status: "split",
+    phase: "plan",
+    verdict: STAGES.plan.split,
+    reason: "issue-200 to issue-203 filed",
+  });
+  assert.deepEqual(steps, [stepOf("investigate"), stepOf("plan")]);
+});
+
+test("roleBrief: only a role that can split names the sub-issues file, and a lane is told about its worktree", () => {
+  // Arrange
+  const done = (role: Role) => `/w/OC-9/swarm/${role}.done`;
+  const subtasksFile = (role: Role) => join(dirname(done(role)), SUBTASKS_FILE);
+
+  // Act
+  const naming = ALL_ROLES.filter((role) =>
+    roleBrief(role, "OC-9", done(role)).includes(subtasksFile(role)),
+  );
+  const laneDiffers = ALL_ROLES.filter(
+    (role) => roleBrief(role, "OC-9", done(role), true) !== roleBrief(role, "OC-9", done(role)),
+  );
+
+  // Assert
+  assert.deepEqual(
+    naming,
+    ALL_ROLES.filter((role) => "SPLIT" in ROLES[role].verdicts),
+  );
+  assert.deepEqual(laneDiffers, ALL_ROLES);
+});
+
+test("step: the run's lead plans a sub-issue with that sub-issue's brief and verdict file", async () => {
+  // Arrange
+  const subDone = "/w/issue-200/swarm/lead.done";
+  const herdr = fakeHerdr({ onWait: [(files) => files.set(subDone, "DONE plan approved")] });
+
+  // Act
+  const result = await conductorFor(herdr).step("lead", "/plan issue-200", "issue-200");
+
+  // Assert
+  assert.deepEqual(result, { verdict: "DONE", reason: "plan approved" });
+  assert.deepEqual(promptsTo(herdr.calls, agentName("OC-1", "lead")).slice(1), [
+    roleBrief("lead", "issue-200", subDone),
+    "/plan issue-200",
+  ]);
+});
+
+test("a lane opens its tabs in the parent's workspace, in its worktree, named after role and slug", async () => {
+  // Arrange
+  const herdr = fakeHerdr();
+  const parentLabel = workspaceLabel("/w", "issue-197");
+  herdr.deps.herdr = withWorkspace(herdr.deps.herdr, { label: parentLabel, workspace_id: "w7" });
+  const lane = createHerdrConductor(
+    {
+      slug: "issue-200",
+      repo: "/work/paxis-zero.swarm/issue-200",
+      workDir: "/w",
+      kind: "claude",
+      parent: "issue-197",
+    },
+    herdr.deps,
+  );
+
+  // Act
+  await lane.ensure("dev");
+
+  // Assert
+  const [tab] = callsOf(herdr.calls, "tab", "create");
+  assert.deepEqual(callsOf(herdr.calls, "workspace", "create"), []);
+  assert.equal(valueAfter(tab ?? [], "--workspace"), "w7");
+  assert.equal(valueAfter(tab ?? [], "--cwd"), "/work/paxis-zero.swarm/issue-200");
+  assert.ok(valueAfter(tab ?? [], "--label")?.includes("dev"));
+  assert.ok(valueAfter(tab ?? [], "--label")?.includes("issue-200"));
+  assert.deepEqual(
+    callsOf(herdr.calls, "agent", "start").map(([, , name]) => name),
+    [agentName("issue-200", "dev")],
+  );
+});
+
+test("splitSummary: one line per sub-issue with its branch, its next step, or why it stopped", () => {
+  // Arrange
+  const subtasks = [
+    { slug: "issue-200", after: [] },
+    { slug: "issue-201", after: ["issue-200"] },
+    { slug: "issue-202", after: ["issue-201"] },
+  ];
+  const outcomes = new Map<string, Outcome>([
+    ["issue-200", { status: "ready", phase: "publish" }],
+    [
+      "issue-201",
+      { status: "blocked", phase: "verify", verdict: "BLOCKED", reason: "no dev server" },
+    ],
+    [
+      "issue-202",
+      { status: "stopped", phase: "implement", verdict: "SKIPPED", reason: "needs issue-201" },
+    ],
+  ]);
+  const published = new Map([["issue-200", "swarm/issue-200"]]);
+
+  // Act
+  const lines = splitSummary(subtasks, { outcomes, published });
+
+  // Assert
+  assert.equal(lines.length, subtasks.length);
+  assert.deepEqual(
+    lines.filter((line, index) => !line.startsWith(subtasks[index]?.slug ?? "?")),
+    [],
+  );
+  assert.ok(lines[0]?.includes("swarm/issue-200"));
+  assert.ok(lines[1]?.includes("no dev server") && lines[1]?.includes("--from verify"));
+  assert.ok(lines[2]?.includes("needs issue-201"));
+});
