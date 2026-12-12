@@ -26,6 +26,16 @@ The loop: verify failures and open review findings (including valid human PR thr
 to `/implement`; `/publish` then pushes to the open PR and `/inspect` re-reviews only the new
 delta, replying to and resolving threads on a yes. Merging stays yours.
 
+## Swarm: one tab per role
+
+In [herdr](https://herdr.dev), `/swarm <slug> [ticket]` runs the phases for you: a `swarm <slug>`
+workspace gets one tab per role (`po`, `lead`, `dev`, `verifier`, `reviewer`), each a Claude Code
+session, or OpenCode with `--kind opencode`. A conductor pane (`skills/swarm/scripts/swarm.ts`)
+sends each command, loops verify failures and review findings back to `dev` (3 rounds by
+default), and stops before `/publish`. The HARD STOPs still wait for you: a herdr notification
+names the tab to answer in. Resume with `--from <phase>`; without `/swarm`, run
+`node <skills dir>/swarm/scripts/swarm.ts <slug>` in a herdr pane.
+
 ## Project guidance
 
 Commands read the guidance for each path they touch: the nearest `AGENTS.md` (Claude Code
