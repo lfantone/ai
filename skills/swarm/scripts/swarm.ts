@@ -10,7 +10,7 @@
  */
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, readFile, rm } from "node:fs/promises";
+import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -117,6 +117,8 @@ export type Herdr = <T>(args: string[]) => Promise<T>;
 
 export interface Files {
   read(file: string): Promise<string | null>;
+  write(file: string, text: string): Promise<void>;
+  modified(file: string): Promise<number | null>;
   remove(file: string): Promise<void>;
   mkdir(dir: string): Promise<void>;
 }
@@ -523,6 +525,52 @@ export function runPipeline(options: Options, conductor: Conductor): Promise<Out
   return runPhases(PHASES.slice(PHASES.indexOf(options.from)), options, conductor);
 }
 
+/** A phase's last verdict in a slug's swarm dir, and when its role wrote it. */
+export interface PhaseRecord {
+  verdict: string;
+  at: number;
+}
+
+/** The phases a sub-issue's lane runs. */
+export const LANE_PHASES = ["implement", "verify", "inspect"] as const satisfies readonly Phase[];
+
+/**
+ * Where a rerun picks a lane up: the first phase whose last verdict is not its pass, or not newer
+ * than the phase before it (a later fix makes verify and review run again). Findings newer than
+ * the last fix send it back to `implement`; `publish` when every phase passed in order.
+ */
+export function resumePhase(
+  records: Partial<Record<Phase, PhaseRecord>>,
+  [phase, ...rest]: readonly Phase[],
+  after = Number.NEGATIVE_INFINITY,
+): Phase | "publish" {
+  if (!phase) return "publish";
+  const record = records[phase];
+  const { pass, retry } = STAGES[phase];
+  if (!record || record.at <= after) return phase;
+  if (retry && record.verdict === retry) return "implement";
+  if (record.verdict !== pass) return phase;
+  return resumePhase(records, rest, record.at);
+}
+
+/** The last verdict of each phase's role in a slug's swarm dir, with when it was written. */
+export async function phaseRecords(
+  files: Files,
+  workDir: string,
+  slug: string,
+  phases: readonly Phase[],
+): Promise<Partial<Record<Phase, PhaseRecord>>> {
+  const entries = await Promise.all(
+    phases.map(async function recordOf(phase): Promise<[Phase, PhaseRecord][]> {
+      const file = join(workDir, slug, "swarm", `${STAGES[phase].role}.done`);
+      const [text, at] = await Promise.all([files.read(file), files.modified(file)]);
+      const verdict = parseVerdict(text)?.verdict;
+      return verdict && at !== null ? [[phase, { verdict, at }]] : [];
+    }),
+  );
+  return Object.fromEntries(entries.flat());
+}
+
 /** What the user reads at the end: what happened, why, and the command that resumes. */
 export function summary(outcome: Outcome, slug: string): string {
   const resume = `swarm ${slug} --from ${outcome.phase}`;
@@ -590,6 +638,21 @@ async function readIfExists(file: string): Promise<string | null> {
   }
 }
 
+/** Writes a text file. */
+async function writeText(file: string, text: string): Promise<void> {
+  await writeFile(file, text);
+}
+
+/** When a file was last written, in milliseconds, or null when it does not exist. */
+async function modifiedAt(file: string): Promise<number | null> {
+  try {
+    return (await stat(file)).mtimeMs;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+}
+
 /** Deletes a file; a missing file is not an error. */
 async function removeFile(file: string): Promise<void> {
   await rm(file, { force: true });
@@ -607,7 +670,13 @@ function printLine(message: string): void {
 
 const NODE_DEPS: Deps = {
   herdr: herdrCli,
-  files: { read: readIfExists, remove: removeFile, mkdir: makeDir },
+  files: {
+    read: readIfExists,
+    write: writeText,
+    modified: modifiedAt,
+    remove: removeFile,
+    mkdir: makeDir,
+  },
   sleep,
   log: printLine,
 };
@@ -615,6 +684,11 @@ const NODE_DEPS: Deps = {
 /** The file a role writes its verdict line to, in the swarm dir of the slug it works on. */
 function doneFile({ workDir }: Session, slug: string, role: Role): string {
   return join(workDir, slug, "swarm", `${role}.done`);
+}
+
+/** The file that records the last command sent to a role, so a rerun can tell it is still on it. */
+function sentFile({ workDir }: Session, slug: string, role: Role): string {
+  return join(workDir, slug, "swarm", `${role}.sent`);
 }
 
 /** The workspace a session's tabs live in: its own run's, or its parent's for a lane. */
@@ -785,13 +859,35 @@ async function openPane(session: Session, role: Role): Promise<string> {
   return created.root_pane.pane_id;
 }
 
-/** Starts a role's agent in a new tab, unless it is already running. */
-async function ensureAgent(session: Session, role: Role): Promise<void> {
+/**
+ * Starts a role's agent in a new tab, unless it is already running.
+ * @returns whether the agent was running already.
+ */
+async function ensureAgent(session: Session, role: Role): Promise<boolean> {
   const name = agentName(session.slug, role);
-  if ((await runningAgents(session)).has(name)) return;
+  if ((await runningAgents(session)).has(name)) return true;
   const pane = await openPane(session, role);
   session.log(`starting ${name} (${session.kind}, ${describeChoice(session.models[role])})`);
   await startAgent(session, role, pane);
+  return false;
+}
+
+/**
+ * Tells whether a running role is still on `command` from an earlier run: it was sent that command
+ * and has not written its verdict. Such a role is waited for, not cleared and sent it again.
+ */
+async function isStillOn(
+  session: Session,
+  wasRunning: boolean,
+  command: string,
+  files: { sent: string; done: string },
+): Promise<boolean> {
+  if (!wasRunning) return false;
+  const [sent, done] = await Promise.all([
+    session.files.read(files.sent),
+    session.files.read(files.done),
+  ]);
+  return sent === command && done === null;
 }
 
 /**
@@ -831,7 +927,8 @@ async function awaitVerdict(session: Session, role: Role, file: string): Promise
 /**
  * Runs one workflow command in a role's tab: starts the role if needed, a new session if the role
  * is fresh, its brief, the command, then its verdict. `slug` is the work the command is about,
- * which differs from the session's when the lead plans a sub-issue.
+ * which differs from the session's when the lead plans a sub-issue. A role still on the same
+ * command from an earlier run is only waited for.
  */
 async function step(
   session: Session,
@@ -839,10 +936,15 @@ async function step(
   command: string,
   slug = session.slug,
 ): Promise<Verdict> {
-  await ensureAgent(session, role);
+  const wasRunning = await ensureAgent(session, role);
   const name = agentName(session.slug, role);
   const file = doneFile(session, slug, role);
+  const sent = sentFile(session, slug, role);
   await session.files.mkdir(dirname(file));
+  if (await isStillOn(session, wasRunning, command, { sent, done: file })) {
+    session.log(`${name} is still on ${command} from the last run: waiting for it`);
+    return awaitVerdict(session, role, file);
+  }
   await session.files.remove(file);
   if (ROLES[role].fresh) {
     await session.herdr(["agent", "prompt", name, KINDS[session.kind].newSession]);
@@ -850,6 +952,7 @@ async function step(
   }
   await submit(session, name, roleBrief(role, slug, file, Boolean(session.parent)));
   session.log(`${name} ← ${command}`);
+  await session.files.write(sent, command);
   await submit(session, name, command);
   return awaitVerdict(session, role, file);
 }
@@ -870,8 +973,8 @@ export function createHerdrConductor(context: Context, deps: Partial<Deps> = {})
     setup() {
       return setup(session);
     },
-    ensure(role: Role) {
-      return ensureAgent(session, role);
+    async ensure(role: Role) {
+      await ensureAgent(session, role);
     },
     step(role: Role, command: string, slug?: string) {
       return step(session, role, command, slug);
@@ -1011,6 +1114,17 @@ function createLanes({ options, repo, workDir, env, umbrella }: SplitContext): L
       return publishedBranch(gitIn, repo, subtask.slug);
     },
     async run(subtask, base) {
+      const records = await phaseRecords(NODE_DEPS.files, workDir, subtask.slug, LANE_PHASES);
+      const from = resumePhase(records, LANE_PHASES);
+      if (from === "publish") {
+        umbrella.log(`${subtask.slug}: verified and reviewed in an earlier run`);
+        await umbrella.notify(
+          `${label}: ${subtask.slug} ready`,
+          `Run /publish ${subtask.slug} in the "dev ${subtask.slug}" tab (branch ${laneBranch(subtask.slug)}).`,
+        );
+        return { status: "ready", phase: "publish" };
+      }
+      if (from !== "implement") umbrella.log(`${subtask.slug}: resuming at ${from}`);
       const lane = await exclusive(async function prepare() {
         const path = await ensureWorktree(gitIn, repo, subtask.slug, base);
         const conductor = createHerdrConductor({
@@ -1023,15 +1137,10 @@ function createLanes({ options, repo, workDir, env, umbrella }: SplitContext): L
           parent: options.slug,
         });
         await conductor.setup();
-        await conductor.ensure(STAGES.implement.role);
+        await conductor.ensure(STAGES[from].role);
         return conductor;
       });
-      const laneOptions = {
-        ...options,
-        slug: subtask.slug,
-        ticket: subtask.slug,
-        from: "implement" as const,
-      };
+      const laneOptions = { ...options, slug: subtask.slug, ticket: subtask.slug, from };
       const outcome = await runPipeline(laneOptions, lane);
       lane.log(summary(outcome, subtask.slug));
       if (outcome.status === "ready")

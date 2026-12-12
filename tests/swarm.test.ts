@@ -14,6 +14,10 @@ import {
   EFFORTS,
   KINDS,
   type Kind,
+  LANE_PHASES,
+  type PhaseRecord,
+  phaseRecords,
+  resumePhase,
   OPENCODE_MODELS,
   opencodeModel,
   type Options,
@@ -480,6 +484,12 @@ function fakeHerdr({
     files: {
       async read(file) {
         return files.get(file) ?? null;
+      },
+      async write(file, text) {
+        files.set(file, text);
+      },
+      async modified(file) {
+        return files.has(file) ? 0 : null;
       },
       async remove(file) {
         files.delete(file);
@@ -1013,4 +1023,134 @@ test("splitSummary: one line per sub-issue with its branch, its next step, or wh
   assert.ok(lines[0]?.includes("swarm/issue-200"));
   assert.ok(lines[1]?.includes("no dev server") && lines[1]?.includes("--from verify"));
   assert.ok(lines[2]?.includes("needs issue-201"));
+});
+
+/** A phase's record: its stage's passing verdict (or `verdict`), written at `at`. */
+function passed(phase: (typeof LANE_PHASES)[number], at: number, verdict?: string): PhaseRecord {
+  return { verdict: verdict ?? STAGES[phase].pass, at };
+}
+
+test("resumePhase: a lane picks up at its first unpassed phase, or at implement when findings wait for a fix", () => {
+  // Arrange
+  const cases: Partial<Record<(typeof LANE_PHASES)[number], PhaseRecord>>[] = [
+    {},
+    { implement: passed("implement", 1) },
+    { implement: passed("implement", 1), verify: passed("verify", 2) },
+    {
+      implement: passed("implement", 1),
+      verify: passed("verify", 2),
+      inspect: passed("inspect", 3),
+    },
+    { implement: passed("implement", 3), verify: passed("verify", 2) },
+    { implement: passed("implement", 1), verify: passed("verify", 2, STAGES.verify.retry) },
+    { implement: passed("implement", 3), verify: passed("verify", 2, STAGES.verify.retry) },
+    {
+      implement: passed("implement", 1),
+      verify: passed("verify", 2),
+      inspect: passed("inspect", 3, STAGES.inspect.retry),
+    },
+    { implement: passed("implement", 1), verify: passed("verify", 2, "BLOCKED") },
+    { verify: passed("verify", 2), inspect: passed("inspect", 3) },
+  ];
+
+  // Act
+  const phases = cases.map((records) => resumePhase(records, LANE_PHASES));
+
+  // Assert
+  assert.deepEqual(phases, [
+    "implement",
+    "verify",
+    "inspect",
+    "publish",
+    "verify",
+    "implement",
+    "verify",
+    "implement",
+    "verify",
+    "implement",
+  ]);
+});
+
+test("phaseRecords: reads each phase's last verdict and when its role wrote it", async () => {
+  // Arrange
+  const written = new Map([
+    ["/w/issue-200/swarm/dev.done", { text: "DONE 3 units", at: 10 }],
+    ["/w/issue-200/swarm/verifier.done", { text: "FAIL V2", at: 20 }],
+  ]);
+  const files: Deps["files"] = {
+    async read(file) {
+      return written.get(file)?.text ?? null;
+    },
+    async modified(file) {
+      return written.get(file)?.at ?? null;
+    },
+    async write() {},
+    async remove() {},
+    async mkdir() {},
+  };
+
+  // Act
+  const records = await phaseRecords(files, "/w", "issue-200", LANE_PHASES);
+
+  // Assert
+  assert.deepEqual(records, {
+    implement: { verdict: "DONE", at: 10 },
+    verify: { verdict: "FAIL", at: 20 },
+  });
+});
+
+test("step: a role still on the same command from the last run is waited for, not sent it again", async () => {
+  // Arrange
+  const name = agentName("OC-1", "dev");
+  const herdr = fakeHerdr({
+    agents: [{ name }],
+    onWait: [(files) => files.set(`${DONE_DIR}/dev.done`, "DONE finished after the restart")],
+  });
+  herdr.files.set(`${DONE_DIR}/dev.sent`, "/implement OC-1");
+
+  // Act
+  const result = await conductorFor(herdr).step("dev", "/implement OC-1");
+
+  // Assert
+  assert.deepEqual(result, { verdict: "DONE", reason: "finished after the restart" });
+  assert.deepEqual(promptsTo(herdr.calls, name), []);
+});
+
+test("step: a role is sent the command when it was on another one, just started, or already finished", async () => {
+  // Arrange
+  const name = agentName("OC-1", "dev");
+  const verdictLater = (files: Map<string, string>) => files.set(`${DONE_DIR}/dev.done`, "DONE");
+  const otherCommand = fakeHerdr({ agents: [{ name }], onWait: [verdictLater] });
+  otherCommand.files.set(`${DONE_DIR}/dev.sent`, "/implement OC-0");
+  const justStarted = fakeHerdr({ onWait: [verdictLater] });
+  justStarted.files.set(`${DONE_DIR}/dev.sent`, "/implement OC-1");
+  const finished = fakeHerdr({ agents: [{ name }], onWait: [verdictLater] });
+  finished.files.set(`${DONE_DIR}/dev.sent`, "/implement OC-1");
+  finished.files.set(`${DONE_DIR}/dev.done`, "DONE from before");
+
+  // Act
+  await Promise.all(
+    [otherCommand, justStarted, finished].map((herdr) =>
+      conductorFor(herdr).step("dev", "/implement OC-1"),
+    ),
+  );
+
+  // Assert
+  assert.deepEqual(
+    [otherCommand, justStarted, finished].map((herdr) => promptsTo(herdr.calls, name).at(-1)),
+    ["/implement OC-1", "/implement OC-1", "/implement OC-1"],
+  );
+});
+
+test("step: records the command it sends, so a rerun can tell the role is still on it", async () => {
+  // Arrange
+  const herdr = fakeHerdr({
+    onWait: [(files) => files.set(`${DONE_DIR}/reviewer.done`, "CLEAN")],
+  });
+
+  // Act
+  await conductorFor(herdr).step("reviewer", "/inspect");
+
+  // Assert
+  assert.equal(herdr.files.get(`${DONE_DIR}/reviewer.sent`), "/inspect");
 });
