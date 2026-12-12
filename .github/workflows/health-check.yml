@@ -27,6 +27,10 @@ jobs:
         with:
           enable-cache: false
       - run: npm ci
+      - name: Dependency audit
+        run: npm audit --audit-level=moderate
+      - name: Registry signatures
+        run: npm audit signatures
       - name: Tests
         run: npm test
       - name: Formatting
