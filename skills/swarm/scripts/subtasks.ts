@@ -302,6 +302,11 @@ async function isWorktree(git: Git, repo: string, path: string): Promise<boolean
   return list.split("\n").includes(`worktree ${path}`);
 }
 
+/** Tells whether the sub-issue's worktree exists. */
+export function hasWorktree(git: Git, repo: string, slug: string): Promise<boolean> {
+  return isWorktree(git, repo, worktreePath(repo, slug));
+}
+
 /**
  * The sub-issue's worktree, created on its `swarm/<slug>` branch from `base` (or the checkout's
  * current commit) unless it exists already.

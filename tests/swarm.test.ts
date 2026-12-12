@@ -14,10 +14,12 @@ import {
   EFFORTS,
   KINDS,
   type Kind,
-  LANE_PHASES,
+  LANE_RECORDS,
+  type LaneRecords,
   type PhaseRecord,
   phaseRecords,
   resumePhase,
+  createLanes,
   OPENCODE_MODELS,
   opencodeModel,
   type Options,
@@ -435,16 +437,21 @@ type Call = string[];
 /**
  * A fake herdr: records every call and answers from fixed responses. `onWait` hooks run in order
  * on each `agent wait`, so a test decides when the role's done file appears. `startErrors` are
- * thrown by the first `agent start` calls, in order.
+ * thrown by the first `agent start` calls, in order. `onPrompt` sees each prompt's text and the
+ * files before herdr takes it, and may throw to refuse it. `agent get` answers `status`.
  */
 function fakeHerdr({
   onWait = [],
   agents = [],
   startErrors = [],
+  onPrompt = () => {},
+  status = "idle",
 }: {
   onWait?: ((files: Map<string, string>) => void)[];
   agents?: { name: string }[];
   startErrors?: HerdrError[];
+  onPrompt?: (text: string, files: Map<string, string>) => void;
+  status?: string;
 } = {}) {
   const calls: Call[] = [];
   const started: { name: string }[] = [];
@@ -459,13 +466,14 @@ function fakeHerdr({
     if (group === "agent" && verb === "start" && errors.length) throw errors.shift();
     if (group === "agent" && verb === "start") started.push({ name: args[2] as string });
     if (group === "agent" && verb === "wait") waits.shift()?.(files);
+    if (group === "agent" && verb === "prompt") onPrompt(args[3] as string, files);
     if (group === "workspace" && verb === "create")
       workspaces.push({ label: valueAfter(args, "--label") ?? "", workspace_id: "w9" });
     return respond(group, verb) as T;
   }
 
   function respond(group: string, verb: string): unknown {
-    if (group === "agent" && verb === "get") return { agent: { agent_status: "idle" } };
+    if (group === "agent" && verb === "get") return { agent: { agent_status: status } };
     if (group === "agent" && verb === "list") return { agents: [...agents, ...started] };
     if (group === "workspace" && verb === "list") return { workspaces };
     if (group === "workspace" && verb === "create")
@@ -1012,7 +1020,7 @@ test("splitSummary: one line per sub-issue with its branch, its next step, or wh
   const published = new Map([["issue-200", "swarm/issue-200"]]);
 
   // Act
-  const lines = splitSummary(subtasks, { outcomes, published });
+  const lines = splitSummary(subtasks, { outcomes, published }, { ...OPTIONS, slug: "issue-197" });
 
   // Assert
   assert.equal(lines.length, subtasks.length);
@@ -1021,61 +1029,126 @@ test("splitSummary: one line per sub-issue with its branch, its next step, or wh
     [],
   );
   assert.ok(lines[0]?.includes("swarm/issue-200"));
-  assert.ok(lines[1]?.includes("no dev server") && lines[1]?.includes("--from verify"));
+  assert.ok(lines[1]?.includes("no dev server"));
+  assert.ok(lines[1]?.includes("swarm issue-197 --from implement"));
   assert.ok(lines[2]?.includes("needs issue-201"));
 });
 
-/** A phase's record: its stage's passing verdict (or `verdict`), written at `at`. */
-function passed(phase: (typeof LANE_PHASES)[number], at: number, verdict?: string): PhaseRecord {
-  return { verdict: verdict ?? STAGES[phase].pass, at };
+/** A record with `verdict` written at `at`. */
+function at(verdict: string, time: number, command?: string): PhaseRecord {
+  return command === undefined ? { verdict, at: time } : { verdict, at: time, command };
 }
 
-test("resumePhase: a lane picks up at its first unpassed phase, or at implement when findings wait for a fix", () => {
+const VERIFY = "/verify local issue-200";
+
+test("resumePhase: a lane resumes where the pipeline left it, in the pipeline's own order", () => {
   // Arrange
-  const cases: Partial<Record<(typeof LANE_PHASES)[number], PhaseRecord>>[] = [
-    {},
-    { implement: passed("implement", 1) },
-    { implement: passed("implement", 1), verify: passed("verify", 2) },
-    {
-      implement: passed("implement", 1),
-      verify: passed("verify", 2),
-      inspect: passed("inspect", 3),
-    },
-    { implement: passed("implement", 3), verify: passed("verify", 2) },
-    { implement: passed("implement", 1), verify: passed("verify", 2, STAGES.verify.retry) },
-    { implement: passed("implement", 3), verify: passed("verify", 2, STAGES.verify.retry) },
-    {
-      implement: passed("implement", 1),
-      verify: passed("verify", 2),
-      inspect: passed("inspect", 3, STAGES.inspect.retry),
-    },
-    { implement: passed("implement", 1), verify: passed("verify", 2, "BLOCKED") },
-    { verify: passed("verify", 2), inspect: passed("inspect", 3) },
+  const { implement, verify, inspect } = STAGES;
+  const cases: [string, LaneRecords][] = [
+    ["nothing yet", {}],
+    ["implement stopped", { implement: at("STOPPED", 1) }],
+    ["implemented", { implement: at(implement.pass, 1) }],
+    ["verify failed", { implement: at(implement.pass, 1), verify: at(verify.retry!, 2) }],
+    ["verify fixed", { implement: at(implement.pass, 3), verify: at(verify.retry!, 2) }],
+    ["verify blocked", { implement: at(implement.pass, 1), verify: at("BLOCKED", 2) }],
+    ["verified", { implement: at(implement.pass, 1), verify: at(verify.pass, 2) }],
+    [
+      "review findings",
+      {
+        implement: at(implement.pass, 1),
+        verify: at(verify.pass, 2),
+        inspect: at(inspect.retry!, 3),
+      },
+    ],
+    [
+      "review findings fixed",
+      {
+        implement: at(implement.pass, 4),
+        verify: at(verify.pass, 2),
+        inspect: at(inspect.retry!, 3),
+      },
+    ],
+    [
+      "clean after a review fix",
+      {
+        implement: at(implement.pass, 4),
+        verify: at(verify.pass, 2),
+        inspect: at(inspect.pass, 5),
+      },
+    ],
+    [
+      "findings again after a review fix",
+      {
+        implement: at(implement.pass, 4),
+        verify: at(verify.pass, 2),
+        inspect: at(inspect.retry!, 5),
+      },
+    ],
+    [
+      "clean",
+      {
+        implement: at(implement.pass, 1),
+        verify: at(verify.pass, 2),
+        inspect: at(inspect.pass, 3),
+      },
+    ],
+    [
+      "implemented again after a clean review",
+      {
+        implement: at(implement.pass, 4),
+        verify: at(verify.pass, 2),
+        inspect: at(inspect.pass, 3),
+      },
+    ],
+    [
+      "plan approved again",
+      {
+        plan: at("DONE", 9),
+        implement: at(implement.pass, 1),
+        verify: at(verify.pass, 2),
+        inspect: at(inspect.pass, 3),
+      },
+    ],
+    [
+      "verified against another target",
+      {
+        implement: at(implement.pass, 1),
+        verify: at(verify.pass, 2, "/verify staging issue-200"),
+        inspect: at(inspect.pass, 3),
+      },
+    ],
   ];
 
   // Act
-  const phases = cases.map((records) => resumePhase(records, LANE_PHASES));
+  const phases = cases.map(([name, records]) => [name, resumePhase(records, VERIFY)]);
 
   // Assert
   assert.deepEqual(phases, [
-    "implement",
-    "verify",
-    "inspect",
-    "publish",
-    "verify",
-    "implement",
-    "verify",
-    "implement",
-    "verify",
-    "implement",
+    ["nothing yet", "implement"],
+    ["implement stopped", "implement"],
+    ["implemented", "verify"],
+    ["verify failed", "implement"],
+    ["verify fixed", "verify"],
+    ["verify blocked", "verify"],
+    ["verified", "inspect"],
+    ["review findings", "implement"],
+    ["review findings fixed", "inspect"],
+    ["clean after a review fix", "publish"],
+    ["findings again after a review fix", "implement"],
+    ["clean", "publish"],
+    ["implemented again after a clean review", "verify"],
+    ["plan approved again", "implement"],
+    ["verified against another target", "verify"],
   ]);
 });
 
-test("phaseRecords: reads each phase's last verdict and when its role wrote it", async () => {
+test("phaseRecords: reads each phase's last verdict, when its role wrote it, and its command", async () => {
   // Arrange
   const written = new Map([
+    ["/w/issue-200/swarm/lead.done", { text: "DONE plan approved", at: 5 }],
     ["/w/issue-200/swarm/dev.done", { text: "DONE 3 units", at: 10 }],
     ["/w/issue-200/swarm/verifier.done", { text: "FAIL V2", at: 20 }],
+    ["/w/issue-200/swarm/verifier.sent", { text: VERIFY, at: 15 }],
   ]);
   const files: Deps["files"] = {
     async read(file) {
@@ -1090,67 +1163,319 @@ test("phaseRecords: reads each phase's last verdict and when its role wrote it",
   };
 
   // Act
-  const records = await phaseRecords(files, "/w", "issue-200", LANE_PHASES);
+  const records = await phaseRecords(files, "/w", "issue-200", LANE_RECORDS);
 
   // Assert
   assert.deepEqual(records, {
+    plan: { verdict: "DONE", at: 5 },
     implement: { verdict: "DONE", at: 10 },
-    verify: { verdict: "FAIL", at: 20 },
+    verify: { verdict: "FAIL", at: 20, command: VERIFY },
   });
 });
 
-test("step: a role still on the same command from the last run is waited for, not sent it again", async () => {
-  // Arrange
-  const name = agentName("OC-1", "dev");
-  const herdr = fakeHerdr({
-    agents: [{ name }],
-    onWait: [(files) => files.set(`${DONE_DIR}/dev.done`, "DONE finished after the restart")],
-  });
+/** A herdr whose `dev` agent from the last run is still on `/implement OC-1`, in `status`. */
+function devStillOn(status: string, onWait: ((files: Map<string, string>) => void)[] = []) {
+  const herdr = fakeHerdr({ agents: [{ name: agentName("OC-1", "dev") }], status, onWait });
   herdr.files.set(`${DONE_DIR}/dev.sent`, "/implement OC-1");
+  return herdr;
+}
+
+/** Writes the dev's verdict. */
+function devDone(files: Map<string, string>): void {
+  files.set(`${DONE_DIR}/dev.done`, "DONE finished");
+}
+
+test("step: a role busy with the same command from the last run is waited for, not sent it again", async () => {
+  // Arrange
+  const working = devStillOn("working", [devDone]);
+  const blocked = devStillOn("blocked", [devDone]);
 
   // Act
-  const result = await conductorFor(herdr).step("dev", "/implement OC-1");
+  const results = await Promise.all(
+    [working, blocked].map((herdr) => conductorFor(herdr).step("dev", "/implement OC-1")),
+  );
 
   // Assert
-  assert.deepEqual(result, { verdict: "DONE", reason: "finished after the restart" });
-  assert.deepEqual(promptsTo(herdr.calls, name), []);
+  assert.deepEqual(
+    results.map(({ verdict }) => verdict),
+    ["DONE", "DONE"],
+  );
+  assert.deepEqual(
+    [working, blocked].map((herdr) => promptsTo(herdr.calls, agentName("OC-1", "dev"))),
+    [[], []],
+  );
 });
 
-test("step: a role is sent the command when it was on another one, just started, or already finished", async () => {
+test("step: a role is sent the command unless it is busy with it from the last run", async () => {
   // Arrange
   const name = agentName("OC-1", "dev");
-  const verdictLater = (files: Map<string, string>) => files.set(`${DONE_DIR}/dev.done`, "DONE");
-  const otherCommand = fakeHerdr({ agents: [{ name }], onWait: [verdictLater] });
+  const idle = devStillOn("idle", [devDone]);
+  const otherCommand = devStillOn("working", [devDone]);
   otherCommand.files.set(`${DONE_DIR}/dev.sent`, "/implement OC-0");
-  const justStarted = fakeHerdr({ onWait: [verdictLater] });
-  justStarted.files.set(`${DONE_DIR}/dev.sent`, "/implement OC-1");
-  const finished = fakeHerdr({ agents: [{ name }], onWait: [verdictLater] });
-  finished.files.set(`${DONE_DIR}/dev.sent`, "/implement OC-1");
+  const finished = devStillOn("working", [devDone]);
   finished.files.set(`${DONE_DIR}/dev.done`, "DONE from before");
+  const notRunning = fakeHerdr({ status: "working", onWait: [devDone] });
+  notRunning.files.set(`${DONE_DIR}/dev.sent`, "/implement OC-1");
 
   // Act
   await Promise.all(
-    [otherCommand, justStarted, finished].map((herdr) =>
+    [idle, otherCommand, finished, notRunning].map((herdr) =>
       conductorFor(herdr).step("dev", "/implement OC-1"),
     ),
   );
 
   // Assert
   assert.deepEqual(
-    [otherCommand, justStarted, finished].map((herdr) => promptsTo(herdr.calls, name).at(-1)),
-    ["/implement OC-1", "/implement OC-1", "/implement OC-1"],
+    [idle, otherCommand, finished, notRunning].map((herdr) => promptsTo(herdr.calls, name).at(-1)),
+    ["/implement OC-1", "/implement OC-1", "/implement OC-1", "/implement OC-1"],
   );
 });
 
-test("step: records the command it sends, so a rerun can tell the role is still on it", async () => {
+test("step: only the run's first command can find a role still on the last run's", async () => {
   // Arrange
+  const verifier = agentName("OC-1", "verifier");
   const herdr = fakeHerdr({
-    onWait: [(files) => files.set(`${DONE_DIR}/reviewer.done`, "CLEAN")],
+    agents: [{ name: verifier }],
+    status: "working",
+    onWait: [devDone, (files) => files.set(`${DONE_DIR}/verifier.done`, "PASS")],
   });
+  herdr.files.set(`${DONE_DIR}/verifier.sent`, "/verify local OC-1");
+  const conductor = conductorFor(herdr);
+
+  // Act
+  await conductor.step("dev", "/implement OC-1");
+  await conductor.step("verifier", "/verify local OC-1");
+
+  // Assert
+  assert.equal(promptsTo(herdr.calls, verifier).at(-1), "/verify local OC-1");
+});
+
+test("step: an agent this run started is sent its command, whatever its files say", async () => {
+  // Arrange
+  const herdr = fakeHerdr({ status: "working", onWait: [devDone] });
+  herdr.files.set(`${DONE_DIR}/dev.sent`, "/implement OC-1");
+  const conductor = conductorFor(herdr);
+
+  // Act
+  await conductor.ensure("dev");
+  await conductor.step("dev", "/implement OC-1");
+
+  // Assert
+  assert.equal(promptsTo(herdr.calls, agentName("OC-1", "dev")).at(-1), "/implement OC-1");
+});
+
+test("step: the command is recorded only once the agent took it up, and the old record goes first", async () => {
+  // Arrange
+  const seen: (string | undefined)[] = [];
+  const herdr = fakeHerdr({
+    onPrompt: (text, files) => {
+      if (text === "/inspect") seen.push(files.get(`${DONE_DIR}/reviewer.sent`));
+    },
+    onWait: [
+      (files) => {
+        seen.push(files.get(`${DONE_DIR}/reviewer.sent`));
+        files.set(`${DONE_DIR}/reviewer.done`, "CLEAN");
+      },
+    ],
+  });
+  herdr.files.set(`${DONE_DIR}/reviewer.sent`, "/inspect");
 
   // Act
   await conductorFor(herdr).step("reviewer", "/inspect");
 
   // Assert
-  assert.equal(herdr.files.get(`${DONE_DIR}/reviewer.sent`), "/inspect");
+  assert.deepEqual(seen, [undefined, "/inspect"]);
+});
+
+test("step: a command refused at an approval prompt is sent again once the prompt is answered", async () => {
+  // Arrange
+  const refusals = [new HerdrError("agent_blocked", "agent is blocked")];
+  const herdr = fakeHerdr({
+    onPrompt: (text) => {
+      if (text === "/implement OC-1" && refusals.length) throw refusals.shift();
+    },
+    onWait: [() => {}, devDone],
+  });
+
+  // Act
+  const result = await conductorFor(herdr).step("dev", "/implement OC-1");
+
+  // Assert
+  assert.equal(result.verdict, "DONE");
+  assert.equal(
+    promptsTo(herdr.calls, agentName("OC-1", "dev")).filter((text) => text === "/implement OC-1")
+      .length,
+    2,
+  );
+  assert.equal(callsOf(herdr.calls, "notification", "show").length, 1);
+  assert.equal(herdr.files.get(`${DONE_DIR}/dev.sent`), "/implement OC-1");
+});
+
+/**
+ * Files with times: each write is later than the one before. `seed` sets files written earlier, as
+ * `[path, text, time]`.
+ */
+function timedFiles(seed: [string, string, number][] = []) {
+  const store = new Map(seed.map(([path, text, time]) => [path, { text, at: time }]));
+  const clock = { now: 100 };
+  const files: Deps["files"] = {
+    async read(file) {
+      return store.get(file)?.text ?? null;
+    },
+    async modified(file) {
+      return store.get(file)?.at ?? null;
+    },
+    async write(file, text) {
+      clock.now += 1;
+      store.set(file, { text, at: clock.now });
+    },
+    async remove(file) {
+      store.delete(file);
+    },
+    async mkdir() {},
+  };
+  return { files, store };
+}
+
+const LANE_DIR = "/w/issue-200/swarm";
+const LANE_VERIFY = "/verify local issue-200";
+
+/** A lane's verdicts from an earlier run that ended verified and reviewed. */
+const FINISHED_LANE: [string, string, number][] = [
+  [`${LANE_DIR}/dev.done`, "DONE 3 units", 1],
+  [`${LANE_DIR}/verifier.done`, "PASS all", 2],
+  [`${LANE_DIR}/verifier.sent`, LANE_VERIFY, 2],
+  [`${LANE_DIR}/reviewer.done`, "CLEAN", 3],
+];
+
+/**
+ * The lanes of a run split from `issue-197`, on a fake herdr and git. `worktree` says whether
+ * issue-200's worktree exists; `onWait` hooks write verdicts into the timed files.
+ */
+function laneHarness({
+  seed = [],
+  worktree = true,
+  from = "implement" as Options["from"],
+  agents = [] as { name: string }[],
+  status = "idle",
+  onWait = [] as ((files: Deps["files"]) => Promise<void>)[],
+} = {}) {
+  const { files, store } = timedFiles(seed);
+  const hooks = [...onWait];
+  const herdr = fakeHerdr({
+    agents,
+    status,
+    onWait: onWait.map(() => () => void hooks.shift()?.(files)),
+  });
+  const git = async (_cwd: string, ...args: string[]) =>
+    args.join(" ") === "worktree list --porcelain"
+      ? ["worktree /repo", ...(worktree ? ["worktree /repo.swarm/issue-200"] : [])].join("\n\n")
+      : "";
+  const lanes = createLanes({
+    options: { ...OPTIONS, slug: "issue-197", from },
+    repo: "/repo",
+    workDir: "/w",
+    env: {},
+    umbrella: {
+      async step() {
+        return { verdict: "DONE", reason: "" };
+      },
+      log() {},
+      async notify() {},
+    },
+    deps: { ...herdr.deps, files },
+    git,
+  });
+  return { lanes, herdr, store };
+}
+
+const SUB = { slug: "issue-200", after: [] };
+
+test("lanes: a lane verified and reviewed in an earlier run asks for /publish from its dev tab, sending nothing", async () => {
+  // Arrange
+  const { lanes, herdr } = laneHarness({ seed: FINISHED_LANE });
+
+  // Act
+  const outcome = await lanes.run(SUB, null);
+
+  // Assert
+  assert.equal(outcome.status, "ready");
+  assert.deepEqual(
+    callsOf(herdr.calls, "agent", "start").map(([, , name]) => name),
+    [agentName("issue-200", "dev")],
+  );
+  assert.deepEqual(callsOf(herdr.calls, "agent", "prompt"), []);
+  assert.ok(
+    callsOf(herdr.calls, "notification", "show").some((call) =>
+      call.join(" ").includes("/publish issue-200"),
+    ),
+  );
+});
+
+test("lanes: a lane starts over at implement when its worktree is gone or the run planned again", async () => {
+  // Arrange
+  const finish = [
+    async (files: Deps["files"]) => files.write(`${LANE_DIR}/dev.done`, "DONE"),
+    async (files: Deps["files"]) => files.write(`${LANE_DIR}/verifier.done`, "PASS"),
+    async (files: Deps["files"]) => files.write(`${LANE_DIR}/reviewer.done`, "CLEAN"),
+  ];
+  const noWorktree = laneHarness({ seed: FINISHED_LANE, worktree: false, onWait: finish });
+  const replanned = laneHarness({ seed: FINISHED_LANE, from: "plan", onWait: finish });
+
+  // Act
+  await Promise.all([noWorktree, replanned].map(({ lanes }) => lanes.run(SUB, null)));
+
+  // Assert
+  assert.deepEqual(
+    [noWorktree, replanned].map(({ herdr }) =>
+      promptsTo(herdr.calls, agentName("issue-200", "dev")).at(-1),
+    ),
+    ["/implement issue-200", "/implement issue-200"],
+  );
+});
+
+test("lanes: a role a resumed lane starts is sent its command, even with the last run's record", async () => {
+  // Arrange
+  const { lanes, herdr } = laneHarness({
+    seed: [
+      [`${LANE_DIR}/dev.done`, "DONE", 1],
+      [`${LANE_DIR}/verifier.sent`, LANE_VERIFY, 2],
+    ],
+    status: "working",
+    onWait: [
+      async (files) => files.write(`${LANE_DIR}/verifier.done`, "PASS"),
+      async (files) => files.write(`${LANE_DIR}/reviewer.done`, "CLEAN"),
+    ],
+  });
+
+  // Act
+  const outcome = await lanes.run(SUB, null);
+
+  // Assert
+  assert.equal(outcome.status, "ready");
+  assert.equal(promptsTo(herdr.calls, agentName("issue-200", "verifier")).at(-1), LANE_VERIFY);
+});
+
+test("lanes: a role of the last run still busy with the lane's command is waited for", async () => {
+  // Arrange
+  const verifier = agentName("issue-200", "verifier");
+  const { lanes, herdr } = laneHarness({
+    seed: [
+      [`${LANE_DIR}/dev.done`, "DONE", 1],
+      [`${LANE_DIR}/verifier.sent`, LANE_VERIFY, 2],
+    ],
+    agents: [{ name: agentName("issue-200", "dev") }, { name: verifier }],
+    status: "working",
+    onWait: [
+      async (files) => files.write(`${LANE_DIR}/verifier.done`, "PASS"),
+      async (files) => files.write(`${LANE_DIR}/reviewer.done`, "CLEAN"),
+    ],
+  });
+
+  // Act
+  await lanes.run(SUB, null);
+
+  // Assert
+  assert.deepEqual(promptsTo(herdr.calls, verifier), []);
+  assert.equal(promptsTo(herdr.calls, agentName("issue-200", "reviewer")).at(-1), "/inspect");
 });

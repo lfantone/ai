@@ -27,16 +27,22 @@
 
 ## Resuming
 
-Rerun the same command with `--from <phase>`; the conductor keeps no state of its own.
+Rerun the same command with `--from <phase>`. Besides the verdicts, the conductor records the
+last command each role took up in `swarm/<role>.sent`.
 
-- Live sessions are reused with the model and account they started with. A role still on the
-  command it is about to get (sent in `swarm/<role>.sent`, no verdict yet) is waited for, not
-  cleared and sent it again, so restarting the conductor never loses work in progress.
+- Live sessions are reused with the model and account they started with.
+- At the rerun's first command only, a role it finds running, busy (working or asking for
+  approval), with that same command in `.sent` and no verdict yet, is waited for instead of
+  cleared and sent it again, so a restart never loses work in progress. A role idle at a question
+  gets the command again. To force a resend, delete the role's `.sent` or stop the agent.
 - A split run with `--from implement` or later goes straight to the lanes: approved sub-issue
-  plans and published sub-issues are skipped. Each other lane resumes from its verdict files: at
-  the first phase that has not passed since the one before it, at `implement` when verify or
-  review findings are newer than the last fix, or straight to "run `/publish`" when verify and
-  review both passed after the last fix.
+  plans and published sub-issues are skipped. Each other lane resumes in the pipeline's order from
+  its verdict files: at implement for new work (a plan approved after the last fix) or findings
+  newer than the last fix, at verify after a fix that verify has not seen or against another
+  `--verify` target, at inspect after a fix for review findings, or straight to "run `/publish`".
+  A lane whose worktree is gone, or any lane of a run started at plan or earlier, starts at
+  implement.
+- A stopped lane resumes with its parent run: `swarm <parent> --from implement`.
 
 ## Gotchas
 
