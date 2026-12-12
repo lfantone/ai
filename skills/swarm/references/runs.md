@@ -21,10 +21,22 @@
   Independent lanes run side by side, `--parallel` at once (3). A lane that needs another starts
   once the user has run `/publish` for that one, on its branch; a failed lane skips its dependents.
 - It stops at the first `BLOCKED` or `STOPPED`, or after the last round, and prints the
-  `--from` command that resumes. Rerunning reuses the live sessions.
+  `--from` command that resumes.
 - It never runs `/publish`: when review is clean it tells the user to run `/publish <slug>` in
-  the dev tab (in a lane, the lane's dev tab). A rerun with `--from implement` or later on a split
-  run goes straight to the lanes.
+  the dev tab (in a lane, the lane's dev tab).
+
+## Resuming
+
+Rerun the same command with `--from <phase>`; the conductor keeps no state of its own.
+
+- Live sessions are reused with the model and account they started with. A role still on the
+  command it is about to get (sent in `swarm/<role>.sent`, no verdict yet) is waited for, not
+  cleared and sent it again, so restarting the conductor never loses work in progress.
+- A split run with `--from implement` or later goes straight to the lanes: approved sub-issue
+  plans and published sub-issues are skipped. Each other lane resumes from its verdict files: at
+  the first phase that has not passed since the one before it, at `implement` when verify or
+  review findings are newer than the last fix, or straight to "run `/publish`" when verify and
+  review both passed after the last fix.
 
 ## Gotchas
 
