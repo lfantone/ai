@@ -3,14 +3,13 @@ name: Health check
 on:
   pull_request:
     types: [opened, synchronize, reopened, edited]
-  push:
-    branches: [main]
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: health-check-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
