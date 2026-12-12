@@ -19,6 +19,7 @@ import { parseArgs as parseCommandLine, promisify } from "node:util";
 import {
   ensureWorktree,
   type Git,
+  hasWorktree,
   type Lanes,
   laneBranch,
   parseSubtasks,
@@ -150,9 +151,19 @@ export interface Context {
   parent?: string;
 }
 
+/**
+ * What a conductor remembers about its own run: the agents it started, and whether it has sent a
+ * command yet. Only a role it found running, at its first command, can still be on the last run's.
+ */
+interface RunState {
+  started: Set<string>;
+  commanded: boolean;
+}
+
 interface Session extends Context, Deps {
   env: Record<string, string>;
   models: Models;
+  run: RunState;
 }
 
 interface AgentList {
@@ -282,7 +293,10 @@ const START_RETRY_MS = 500;
 const START_TIMEOUT_MS = "120000";
 const NEW_SESSION_SETTLE_MS = 1500;
 const PUBLISH_POLL_MS = 30_000;
-const SETTLED_ERRORS = new Set(["agent_prompt_stalled", "agent_blocked", "timeout"]);
+const SETTLED_ERRORS = ["agent_prompt_stalled", "timeout"];
+const UNBLOCKED = ["--until", "idle", "--until", "working", "--until", "done"];
+const BUSY_STATUSES = ["working", "blocked"];
+const STARTED = ["--until", "working", "--until", "blocked"];
 
 /**
  * Variables a role's tab must share with the conductor. New herdr tabs don't inherit the creator's
@@ -525,35 +539,69 @@ export function runPipeline(options: Options, conductor: Conductor): Promise<Out
   return runPhases(PHASES.slice(PHASES.indexOf(options.from)), options, conductor);
 }
 
-/** A phase's last verdict in a slug's swarm dir, and when its role wrote it. */
+/** A phase's last verdict in a slug's swarm dir, when its role wrote it, and the command it got. */
 export interface PhaseRecord {
   verdict: string;
   at: number;
+  command?: string;
 }
 
-/** The phases a sub-issue's lane runs. */
-export const LANE_PHASES = ["implement", "verify", "inspect"] as const satisfies readonly Phase[];
+/** The last record of each phase a lane's resume depends on: its plan, then its three loops. */
+export type LaneRecords = Partial<Record<"plan" | "implement" | "verify" | "inspect", PhaseRecord>>;
+
+/** The phases whose records decide where a lane resumes. */
+export const LANE_RECORDS = ["plan", "implement", "verify", "inspect"] as const;
+
+/** Where a lane goes after review: done on a clean review, back to the developer on findings. */
+function afterReview({ verdict }: PhaseRecord): Phase | "publish" {
+  if (verdict === STAGES.inspect.pass) return "publish";
+  if (verdict === STAGES.inspect.retry) return "implement";
+  return "inspect";
+}
+
+/** Where a lane goes when its last verify came after its last fix. */
+function afterVerify(verify: PhaseRecord, inspect: PhaseRecord | undefined): Phase | "publish" {
+  if (verify.verdict === STAGES.verify.retry) return "implement";
+  if (verify.verdict !== STAGES.verify.pass) return "verify";
+  if (!inspect || inspect.at < verify.at) return "inspect";
+  return afterReview(inspect);
+}
 
 /**
- * Where a rerun picks a lane up: the first phase whose last verdict is not its pass, or not newer
- * than the phase before it (a later fix makes verify and review run again). Findings newer than
- * the last fix send it back to `implement`; `publish` when every phase passed in order.
+ * Where a lane whose last fix came after its last verify goes. The pipeline verifies once, then
+ * loops review and fixes without verifying again, so a pass followed by review findings and their
+ * fix still counts; any other fix needs a new verify.
  */
-export function resumePhase(
-  records: Partial<Record<Phase, PhaseRecord>>,
-  [phase, ...rest]: readonly Phase[],
-  after = Number.NEGATIVE_INFINITY,
+function afterFix(
+  fix: PhaseRecord,
+  verify: PhaseRecord,
+  inspect: PhaseRecord | undefined,
 ): Phase | "publish" {
-  if (!phase) return "publish";
-  const record = records[phase];
-  const { pass, retry } = STAGES[phase];
-  if (!record || record.at <= after) return phase;
-  if (retry && record.verdict === retry) return "implement";
-  if (record.verdict !== pass) return phase;
-  return resumePhase(records, rest, record.at);
+  if (verify.verdict !== STAGES.verify.pass || !inspect || inspect.at < verify.at) return "verify";
+  if (inspect.at > fix.at) return afterReview(inspect);
+  return inspect.verdict === STAGES.inspect.retry ? "inspect" : "verify";
 }
 
-/** The last verdict of each phase's role in a slug's swarm dir, with when it was written. */
+/**
+ * Where a rerun picks a lane up, following the pipeline's order: implement, then verify until it
+ * passes, then review and fixes until review is clean. A plan approved after the last fix means new
+ * work, so implement; findings newer than the last fix go back to implement; a pass against another
+ * verify command than `verifyCommand` is verified again. `publish` when nothing is left.
+ */
+export function resumePhase(
+  { plan, implement, verify, inspect }: LaneRecords,
+  verifyCommand: string,
+): Phase | "publish" {
+  if (!implement || implement.verdict !== STAGES.implement.pass) return "implement";
+  if (plan && plan.at > implement.at) return "implement";
+  if (!verify) return "verify";
+  const next =
+    verify.at > implement.at ? afterVerify(verify, inspect) : afterFix(implement, verify, inspect);
+  const verifiedElsewhere = verify.command !== undefined && verify.command !== verifyCommand;
+  return verifiedElsewhere && (next === "inspect" || next === "publish") ? "verify" : next;
+}
+
+/** The last verdict of each phase's role in a slug's swarm dir, with its time and command. */
 export async function phaseRecords(
   files: Files,
   workDir: string,
@@ -562,18 +610,29 @@ export async function phaseRecords(
 ): Promise<Partial<Record<Phase, PhaseRecord>>> {
   const entries = await Promise.all(
     phases.map(async function recordOf(phase): Promise<[Phase, PhaseRecord][]> {
-      const file = join(workDir, slug, "swarm", `${STAGES[phase].role}.done`);
-      const [text, at] = await Promise.all([files.read(file), files.modified(file)]);
+      const base = join(workDir, slug, "swarm", STAGES[phase].role);
+      const [text, at, command] = await Promise.all([
+        files.read(`${base}.done`),
+        files.modified(`${base}.done`),
+        files.read(`${base}.sent`),
+      ]);
       const verdict = parseVerdict(text)?.verdict;
-      return verdict && at !== null ? [[phase, { verdict, at }]] : [];
+      if (!verdict || at === null) return [];
+      return [[phase, command === null ? { verdict, at } : { verdict, at, command }]];
     }),
   );
   return Object.fromEntries(entries.flat());
 }
 
-/** What the user reads at the end: what happened, why, and the command that resumes. */
-export function summary(outcome: Outcome, slug: string): string {
-  const resume = `swarm ${slug} --from ${outcome.phase}`;
+/**
+ * What the user reads at the end: what happened, why, and the command that resumes (for a lane,
+ * the parent run's).
+ */
+export function summary(
+  outcome: Outcome,
+  slug: string,
+  resume = `swarm ${slug} --from ${outcome.phase}`,
+): string {
   const said = outcome.reason ? `${outcome.verdict}: ${outcome.reason}` : outcome.verdict;
   switch (outcome.status) {
     case "ready":
@@ -779,13 +838,26 @@ async function callUser(session: Session, role: Role, why: string): Promise<void
 }
 
 /**
- * Submits a message and waits for the agent to settle. A stalled or blocked submission settles
- * later, so it is not an error.
+ * Submits a message and waits for the agent to reach one of `until` (by default, to settle). A
+ * stalled submission or a timeout settles later, so it is not an error. herdr refuses a message to
+ * an agent stopped at a prompt before sending anything, so the user is called and the message sent
+ * again once the prompt is answered.
  */
-async function submit(session: Session, name: string, text: string): Promise<void> {
+async function submit(
+  session: Session,
+  role: Role,
+  text: string,
+  until: string[] = [],
+): Promise<void> {
+  const name = agentName(session.slug, role);
   try {
-    await session.herdr(["agent", "prompt", name, text, "--wait"]);
+    await session.herdr(["agent", "prompt", name, text, "--wait", ...until]);
   } catch (error) {
+    if (isHerdrError(error, "agent_blocked")) {
+      await callUser(session, role, "is asking for approval");
+      await session.herdr(["agent", "wait", name, ...UNBLOCKED]);
+      return submit(session, role, text, until);
+    }
     if (!isHerdrError(error, ...SETTLED_ERRORS)) throw error;
   }
 }
@@ -859,35 +931,38 @@ async function openPane(session: Session, role: Role): Promise<string> {
   return created.root_pane.pane_id;
 }
 
-/**
- * Starts a role's agent in a new tab, unless it is already running.
- * @returns whether the agent was running already.
- */
+/** Starts a role's agent in a new tab, unless it is already running. */
 async function ensureAgent(session: Session, role: Role): Promise<boolean> {
   const name = agentName(session.slug, role);
   if ((await runningAgents(session)).has(name)) return true;
   const pane = await openPane(session, role);
   session.log(`starting ${name} (${session.kind}, ${describeChoice(session.models[role])})`);
+  session.run.started.add(name);
   await startAgent(session, role, pane);
   return false;
 }
 
 /**
- * Tells whether a running role is still on `command` from an earlier run: it was sent that command
- * and has not written its verdict. Such a role is waited for, not cleared and sent it again.
+ * Tells whether a role is still on `command` from the last run, so it is waited for instead of
+ * cleared and sent it again. Only at this run's first command, only for an agent this run did not
+ * start, and only when the agent is busy with that command: it was sent last, it has no verdict,
+ * and herdr sees it working or asking for approval.
  */
 async function isStillOn(
   session: Session,
-  wasRunning: boolean,
+  role: Role,
   command: string,
   files: { sent: string; done: string },
 ): Promise<boolean> {
-  if (!wasRunning) return false;
+  const name = agentName(session.slug, role);
+  if (session.run.commanded || session.run.started.has(name)) return false;
   const [sent, done] = await Promise.all([
     session.files.read(files.sent),
     session.files.read(files.done),
   ]);
-  return sent === command && done === null;
+  if (sent !== command || done !== null) return false;
+  const { agent } = await session.herdr<AgentInfo>(["agent", "get", name]);
+  return BUSY_STATUSES.includes(agent?.agent_status ?? "");
 }
 
 /**
@@ -927,8 +1002,8 @@ async function awaitVerdict(session: Session, role: Role, file: string): Promise
 /**
  * Runs one workflow command in a role's tab: starts the role if needed, a new session if the role
  * is fresh, its brief, the command, then its verdict. `slug` is the work the command is about,
- * which differs from the session's when the lead plans a sub-issue. A role still on the same
- * command from an earlier run is only waited for.
+ * which differs from the session's when the lead plans a sub-issue. The command is recorded in
+ * `<role>.sent` once the agent took it up; a role still on it from the last run is only waited for.
  */
 async function step(
   session: Session,
@@ -936,24 +1011,26 @@ async function step(
   command: string,
   slug = session.slug,
 ): Promise<Verdict> {
-  const wasRunning = await ensureAgent(session, role);
+  await ensureAgent(session, role);
   const name = agentName(session.slug, role);
   const file = doneFile(session, slug, role);
   const sent = sentFile(session, slug, role);
   await session.files.mkdir(dirname(file));
-  if (await isStillOn(session, wasRunning, command, { sent, done: file })) {
+  const stillOn = await isStillOn(session, role, command, { sent, done: file });
+  session.run.commanded = true;
+  if (stillOn) {
     session.log(`${name} is still on ${command} from the last run: waiting for it`);
     return awaitVerdict(session, role, file);
   }
-  await session.files.remove(file);
+  await Promise.all([session.files.remove(file), session.files.remove(sent)]);
   if (ROLES[role].fresh) {
     await session.herdr(["agent", "prompt", name, KINDS[session.kind].newSession]);
     await session.sleep(NEW_SESSION_SETTLE_MS);
   }
-  await submit(session, name, roleBrief(role, slug, file, Boolean(session.parent)));
+  await submit(session, role, roleBrief(role, slug, file, Boolean(session.parent)));
   session.log(`${name} ← ${command}`);
+  await submit(session, role, command, STARTED);
   await session.files.write(sent, command);
-  await submit(session, name, command);
   return awaitVerdict(session, role, file);
 }
 
@@ -968,6 +1045,7 @@ export function createHerdrConductor(context: Context, deps: Partial<Deps> = {})
     ...context,
     env: context.env ?? {},
     models: context.models ?? ROLE_MODELS,
+    run: { started: new Set(), commanded: false },
   };
   return {
     setup() {
@@ -1085,70 +1163,100 @@ function createQueue() {
   };
 }
 
-/** What a split run shares with its lanes. */
-interface SplitContext {
+/** What a split run shares with its lanes. `deps` and `git` replace Node's (tests pass fakes). */
+export interface SplitContext {
   options: Options;
   repo: string;
   workDir: string;
   env: Record<string, string>;
-  umbrella: HerdrConductor;
+  umbrella: Conductor & Pick<HerdrConductor, "notify">;
+  deps?: Partial<Deps>;
+  git?: Git;
+}
+
+/** A lane ready to run: its conductor and the phase it resumes at. */
+interface PreparedLane {
+  conductor: HerdrConductor;
+  from: Phase | "publish";
+}
+
+/** The command that resumes a lane: its parent run's, which finds each lane's place again. */
+function laneResume(options: Options): string {
+  return `swarm ${options.slug} --from implement`;
 }
 
 /**
- * Lanes backed by git worktrees and herdr tabs. A lane's first tab opens one lane at a time, so
- * lanes starting together cannot both create the run's workspace.
+ * Lanes backed by git worktrees and herdr tabs. One lane at a time prepares (its worktree, where it
+ * resumes, its first tabs), so lanes starting together cannot both create the run's workspace, and
+ * each reads its verdict files just before it runs.
  */
-function createLanes({ options, repo, workDir, env, umbrella }: SplitContext): Lanes {
+export function createLanes(context: SplitContext): Lanes {
+  const { options, repo, workDir, env, umbrella } = context;
+  const deps: Deps = { ...NODE_DEPS, ...context.deps };
+  const git = context.git ?? gitIn;
   const exclusive = createQueue();
   const label = workspaceLabel(workDir, options.slug);
+  const replanned = PHASES.indexOf(options.from) <= PHASES.indexOf("plan");
+
+  function laneOptions(slug: string): Options {
+    return { ...options, slug, ticket: slug };
+  }
+
+  async function prepare(subtask: Subtask, base: string | null): Promise<PreparedLane> {
+    const fresh = replanned || !(await hasWorktree(git, repo, subtask.slug));
+    const path = await ensureWorktree(git, repo, subtask.slug, base);
+    const conductor = createHerdrConductor(
+      {
+        slug: subtask.slug,
+        repo: path,
+        workDir,
+        kind: options.kind,
+        env,
+        models: options.models,
+        parent: options.slug,
+      },
+      deps,
+    );
+    await conductor.setup();
+    const records = await phaseRecords(deps.files, workDir, subtask.slug, LANE_RECORDS);
+    const verifyCommand = commandFor("verify", laneOptions(subtask.slug));
+    const from = fresh ? "implement" : resumePhase(records, verifyCommand);
+    await conductor.ensure(STAGES.implement.role);
+    if (from !== "publish") await conductor.ensure(STAGES[from].role);
+    return { conductor, from };
+  }
+
+  async function ready(conductor: HerdrConductor, slug: string): Promise<Outcome> {
+    await conductor.notify(
+      `${label}: ${slug} ready`,
+      `Run /publish ${slug} in the "dev ${slug}" tab (branch ${laneBranch(slug)}).`,
+    );
+    return { status: "ready", phase: "publish" };
+  }
 
   async function awaitPublish(subtask: Subtask): Promise<string> {
-    const branch = await publishedBranch(gitIn, repo, subtask.slug);
+    const branch = await publishedBranch(git, repo, subtask.slug);
     if (branch) return branch;
-    await sleep(PUBLISH_POLL_MS);
+    await deps.sleep(PUBLISH_POLL_MS);
     return awaitPublish(subtask);
   }
 
   return {
     published(subtask) {
-      return publishedBranch(gitIn, repo, subtask.slug);
+      return publishedBranch(git, repo, subtask.slug);
     },
     async run(subtask, base) {
-      const records = await phaseRecords(NODE_DEPS.files, workDir, subtask.slug, LANE_PHASES);
-      const from = resumePhase(records, LANE_PHASES);
-      if (from === "publish") {
-        umbrella.log(`${subtask.slug}: verified and reviewed in an earlier run`);
-        await umbrella.notify(
-          `${label}: ${subtask.slug} ready`,
-          `Run /publish ${subtask.slug} in the "dev ${subtask.slug}" tab (branch ${laneBranch(subtask.slug)}).`,
-        );
-        return { status: "ready", phase: "publish" };
-      }
-      if (from !== "implement") umbrella.log(`${subtask.slug}: resuming at ${from}`);
-      const lane = await exclusive(async function prepare() {
-        const path = await ensureWorktree(gitIn, repo, subtask.slug, base);
-        const conductor = createHerdrConductor({
-          slug: subtask.slug,
-          repo: path,
-          workDir,
-          kind: options.kind,
-          env,
-          models: options.models,
-          parent: options.slug,
-        });
-        await conductor.setup();
-        await conductor.ensure(STAGES[from].role);
-        return conductor;
+      const { conductor, from } = await exclusive(function prepareLane() {
+        return prepare(subtask, base);
       });
-      const laneOptions = { ...options, slug: subtask.slug, ticket: subtask.slug, from };
-      const outcome = await runPipeline(laneOptions, lane);
-      lane.log(summary(outcome, subtask.slug));
-      if (outcome.status === "ready")
-        await lane.notify(
-          `${label}: ${subtask.slug} ready`,
-          `Run /publish ${subtask.slug} in the "dev ${subtask.slug}" tab (branch ${laneBranch(subtask.slug)}).`,
-        );
-      return outcome;
+      if (from === "publish") {
+        conductor.log(`${subtask.slug}: verified and reviewed in an earlier run`);
+        return ready(conductor, subtask.slug);
+      }
+      if (from !== "implement") conductor.log(`${subtask.slug}: resuming at ${from}`);
+      const outcome = await runPipeline({ ...laneOptions(subtask.slug), from }, conductor);
+      conductor.log(summary(outcome, subtask.slug, laneResume(options)));
+      return outcome.status === "ready" ? ready(conductor, subtask.slug) : outcome;
     },
     awaitPublish,
     log(message) {
@@ -1158,7 +1266,11 @@ function createLanes({ options, repo, workDir, env, umbrella }: SplitContext): L
 }
 
 /** One line per sub-issue for the final summary: published, ready to publish, or why it stopped. */
-export function splitSummary(subtasks: Subtask[], { outcomes, published }: SplitResult): string[] {
+export function splitSummary(
+  subtasks: Subtask[],
+  { outcomes, published }: SplitResult,
+  options: Options,
+): string[] {
   return subtasks.map(function line({ slug }) {
     const branch = published.get(slug);
     const outcome = outcomes.get(slug);
@@ -1166,7 +1278,7 @@ export function splitSummary(subtasks: Subtask[], { outcomes, published }: Split
     if (!outcome) return `${slug}: never started`;
     if (outcome.status === "ready")
       return `${slug}: verified and reviewed, run /publish ${slug} in its dev tab`;
-    return `${slug}: ${summary(outcome, slug)}`;
+    return `${slug}: ${summary(outcome, slug, laneResume(options))}`;
   });
 }
 
@@ -1179,7 +1291,7 @@ async function runSplit(context: SplitContext): Promise<{ done: boolean; message
   const stop = await planSubtasks(umbrella, subtasks, workDir);
   if (stop) return { done: false, message: summary(stop, options.slug) };
   const result = await runSubtasks(subtasks, createLanes(context), options.parallel);
-  const lines = splitSummary(subtasks, result);
+  const lines = splitSummary(subtasks, result, options);
   const done = subtasks.every(function finished({ slug }) {
     return result.outcomes.get(slug)?.status === "ready";
   });
