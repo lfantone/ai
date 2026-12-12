@@ -28,7 +28,7 @@ delta, replying to and resolving threads on a yes. Merging stays yours.
 
 ## Swarm: one tab per role
 
-In [herdr](https://herdr.dev), `/swarm <slug> [ticket]` runs the phases for you: a `swarm <slug>`
+In [herdr](https://herdr.dev), `/swarm <slug> [ticket]` runs the phases for you: a `<repository> | <slug>`
 workspace gets one tab per role (`po`, `lead`, `dev`, `verifier`, `reviewer`), each a Claude Code
 session, or OpenCode with `--kind opencode`. A conductor pane (`skills/swarm/scripts/swarm.ts`)
 sends each command, loops verify failures and review findings back to `dev` (3 rounds by

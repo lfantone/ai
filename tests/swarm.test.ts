@@ -10,19 +10,24 @@ import {
   HerdrError,
   INHERITED_ENV,
   inheritedEnv,
+  EFFORTS,
   KINDS,
   type Kind,
+  OPENCODE_MODELS,
+  opencodeModel,
   type Options,
   type Outcome,
   PHASES,
   parseArgs,
   parseVerdict,
   type Role,
+  ROLE_MODELS,
   ROLES,
   roleBrief,
   runPipeline,
   STAGES,
   summary,
+  workspaceLabel,
   type Verdict,
 } from "../skills/swarm/scripts/swarm.ts";
 
@@ -33,6 +38,7 @@ const OPTIONS: Options = {
   from: "investigate",
   rounds: 3,
   verify: "local",
+  models: ROLE_MODELS,
 };
 
 const ALL_ROLES = Object.keys(ROLES) as Role[];
@@ -233,6 +239,7 @@ test("parseArgs: turns the command line into options, with defaults", () => {
       from: "investigate",
       rounds: 3,
       verify: "local",
+      models: ROLE_MODELS,
     },
     {
       slug: "logout",
@@ -241,6 +248,7 @@ test("parseArgs: turns the command line into options, with defaults", () => {
       from: "investigate",
       rounds: 2,
       verify: "local",
+      models: ROLE_MODELS,
     },
     {
       slug: "OC-12",
@@ -249,6 +257,7 @@ test("parseArgs: turns the command line into options, with defaults", () => {
       from: "verify",
       rounds: 3,
       verify: "env https://x.test",
+      models: ROLE_MODELS,
     },
   ]);
 });
@@ -263,6 +272,10 @@ test("parseArgs: rejects a missing or invalid slug, unknown options, and out-of-
     ["OC-1", "--rounds", "0"],
     ["OC-1", "--rounds"],
     ["OC-1", "--yolo"],
+    ["OC-1", "--model", "boss=opus"],
+    ["OC-1", "--model", "verifier"],
+    ["OC-1", "--model", "verifier="],
+    ["OC-1", "--effort", "reviewer=extreme"],
   ];
 
   // Act
@@ -704,3 +717,158 @@ test("setup: every tab and workspace it opens gets the inherited variables, and 
     ALL_ROLES.map(() => []),
   );
 });
+
+test("parseArgs: --model and --effort override single roles and keep the other defaults", () => {
+  // Arrange
+  const argv = [
+    "OC-1",
+    "--model",
+    "verifier=opus",
+    "--effort",
+    "verifier=high",
+    "--model",
+    "reviewer=openai/gpt-6",
+  ];
+
+  // Act
+  const { models } = parseArgs(argv);
+
+  // Assert
+  assert.deepEqual(models, {
+    ...ROLE_MODELS,
+    verifier: { model: "opus", effort: "high" },
+    reviewer: { model: "openai/gpt-6", effort: ROLE_MODELS.reviewer.effort },
+  });
+});
+
+test("ROLE_MODELS: every role has a model and a valid effort", () => {
+  // Arrange
+  const roles = ALL_ROLES;
+
+  // Act
+  const invalid = roles.filter(
+    (role) =>
+      !ROLE_MODELS[role]?.model ||
+      !(EFFORTS as readonly string[]).includes(ROLE_MODELS[role]?.effort),
+  );
+
+  // Assert
+  assert.deepEqual(invalid, []);
+});
+
+test("opencodeModel: maps a tier to its OpenCode id, keeps a full id, and adds the effort variant", () => {
+  // Arrange
+  const choices = [
+    { model: "opus", effort: "high" },
+    { model: "openai/gpt-6", effort: "low" },
+  ] as const;
+
+  // Act
+  const ids = choices.map(opencodeModel);
+
+  // Assert
+  assert.deepEqual(ids, [`${OPENCODE_MODELS.opus}#high`, "openai/gpt-6#low"]);
+});
+
+/** The value after `flag` in one herdr call. */
+function valueAfter(call: Call, flag: string): string | undefined {
+  const index = call.indexOf(flag);
+  return index === -1 ? undefined : call[index + 1];
+}
+
+test("setup: Claude Code roles start with their model and effort", async () => {
+  // Arrange
+  const herdr = fakeHerdr();
+
+  // Act
+  await conductorFor(herdr, "claude").setup();
+
+  // Assert
+  const starts = callsOf(herdr.calls, "agent", "start");
+  assert.deepEqual(
+    starts.map((call) => ({
+      model: valueAfter(call, "--model"),
+      effort: valueAfter(call, "--effort"),
+    })),
+    ALL_ROLES.map((role) => ROLE_MODELS[role]),
+  );
+});
+
+test("setup: OpenCode roles run standalone, with their model in their tab's config", async () => {
+  // Arrange
+  const herdr = fakeHerdr();
+  const inherited = { CLAUDE_CONFIG_DIR: "/home/me/.claude-other" };
+
+  // Act
+  await conductorFor(herdr, "opencode", inherited).setup();
+
+  // Assert
+  const opened = [
+    ...callsOf(herdr.calls, "workspace", "create"),
+    ...callsOf(herdr.calls, "tab", "create"),
+  ];
+  const configs = opened.map((call) =>
+    Object.fromEntries(envOf(call).map((pair) => pair.split(/=(.*)/).slice(0, 2))),
+  );
+  assert.deepEqual(
+    configs.map((env) => JSON.parse(env.OPENCODE_CONFIG_CONTENT ?? "{}").model),
+    ALL_ROLES.map((role) => opencodeModel(ROLE_MODELS[role])),
+  );
+  assert.deepEqual(
+    configs.map((env) => env.CLAUDE_CONFIG_DIR),
+    ALL_ROLES.map(() => inherited.CLAUDE_CONFIG_DIR),
+  );
+  assert.deepEqual(
+    callsOf(herdr.calls, "agent", "start").filter((call) => !call.includes("--standalone")),
+    [],
+  );
+});
+
+test("workspaceLabel: names the repository, then the slug", () => {
+  // Arrange
+  const runs = [
+    { workDir: "/home/me/.agents/work/paxis-zero", slug: "issue-197" },
+    { workDir: "/home/me/.agents/work/ai", slug: "OC-12" },
+  ];
+
+  // Act
+  const labels = runs.map(({ workDir, slug }) => workspaceLabel(workDir, slug));
+
+  // Assert
+  assert.deepEqual(labels, ["paxis-zero | issue-197", "ai | OC-12"]);
+});
+
+test("setup: opens the workspace under the run's label and reuses one that has it", async () => {
+  // Arrange
+  const fresh = fakeHerdr();
+  const existing = fakeHerdr();
+  const label = workspaceLabel("/w", "OC-1");
+  existing.deps.herdr = withWorkspace(existing.deps.herdr, { label, workspace_id: "w5" });
+
+  // Act
+  await conductorFor(fresh).setup();
+  await conductorFor(existing).setup();
+
+  // Assert
+  assert.deepEqual(
+    callsOf(fresh.calls, "workspace", "create").map((call) => valueAfter(call, "--label")),
+    [label],
+  );
+  assert.deepEqual(callsOf(existing.calls, "workspace", "create"), []);
+  assert.deepEqual(
+    callsOf(existing.calls, "tab", "create").map((call) => valueAfter(call, "--workspace")),
+    ALL_ROLES.map(() => "w5"),
+  );
+});
+
+/** A herdr whose workspace list also holds `workspace`; every other call goes to `herdr`. */
+function withWorkspace(
+  herdr: Deps["herdr"],
+  workspace: { label: string; workspace_id: string },
+): Deps["herdr"] {
+  return async function listing<T>(args: string[]): Promise<T> {
+    const response = await herdr<T>(args);
+    const [group, verb] = args;
+    return (group === "workspace" && verb === "list" ? { workspaces: [workspace] } : response) as T;
+  };
+}
