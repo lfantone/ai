@@ -201,7 +201,7 @@ npm run check:skills                                                # every skil
 ```
 
 The `Health check` workflow (`.github/workflows/health-check.yml`) runs the last three on every
-pull request and every push to `main`.
+pull request, and on `main` as the first job of the `Release` workflow.
 
 ## Writing tests
 
@@ -256,3 +256,10 @@ If a body is included, it must be a bullet list of completed tasks. Short and co
 `.githooks/commit-msg` checks every message with commitlint (`.commitlintrc.json`: the
 conventional config, with long body lines only a warning). The health check also lints a pull
 request's commits and its title, because a squash merge uses the title as the commit message.
+
+## Releases
+
+Every push to `main` runs the `Release` workflow: the health check, then semantic-release
+(`.releaserc.json`, `conventionalcommits` preset). `feat` → minor, `fix` and `perf` → patch, a `!`
+or a `BREAKING CHANGE:` footer → major; other types release nothing. A release is a `vX.Y.Z` tag
+and a GitHub Release with generated notes: nothing is committed back or published to npm.
