@@ -1314,6 +1314,10 @@ test("commands and the reviewer retain their explicit safety gates", () => {
           pattern: /Chrome DevTools MCP:[^\n]*`navigate_page`/,
         },
         {
+          name: "OpenCode Browse outside OpenCode is driven through execute",
+          pattern: /outside OpenCode only `tabs` and `execute`/,
+        },
+        {
           name: "no browser blocks at once",
           pattern: /`blocked: no browser tools` immediately/,
         },
