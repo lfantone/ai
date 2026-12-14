@@ -15,7 +15,7 @@ in one search first):
 - Claude in Chrome: `tabs_context_mcp`, `tabs_create_mcp`, `navigate`, `read_page` or `find`,
   `computer`, `form_input`, `read_console_messages`, `read_network_requests`.
 - OpenCode Browse (`browse`): `tabs`, `navigate`, `snapshot`, `click`, `fill`, `screenshot`,
-  `network`.
+  `network`; outside OpenCode only `tabs` and `execute`, which runs Playwright `page` code.
 - Chrome DevTools MCP: `navigate_page`, `take_snapshot`, `click`, `fill`, `wait_for`,
   `take_screenshot`, console and network tools.
 
