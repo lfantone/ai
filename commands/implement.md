@@ -38,6 +38,13 @@ Run the project's test, lint, typecheck, and build. Fix the failures this change
 report any others verbatim. Tick done units in `plan.md`; mark fixed FAIL lines and
 findings `fixed`. Never commit.
 
+Last, append a line to the work dir's `gates.md`: the working tree's id, PASS or FAIL, the date,
+and the commands. Later phases skip the gates on a tree that passed.
+
+```bash
+I=$(mktemp) && cp "$(git rev-parse --git-path index)" "$I" && GIT_INDEX_FILE=$I git add -A && GIT_INDEX_FILE=$I git write-tree; rm -f "$I"
+```
+
 If the work, or a review finding it fixed, revealed a reusable rule for a path that its
 guidance lacks, offer to add it as one line to that guidance (the file `AGENTS.md` names for
 the path, else the nearest `AGENTS.md`) — only on a yes.

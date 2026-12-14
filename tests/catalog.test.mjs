@@ -1208,6 +1208,10 @@ test("commands and the reviewer retain their explicit safety gates", () => {
             /changes\s+a\s+decision\s+or\s+a\s+criterion\s+→\s+stop\s+and\s+ask/,
         },
         { name: "never commits", pattern: /Never commit\./ },
+        {
+          name: "a gate run is recorded against the working tree",
+          pattern: /`gates\.md`[\s\S]*git write-tree/,
+        },
       ],
     },
     {
@@ -1243,6 +1247,11 @@ test("commands and the reviewer retain their explicit safety gates", () => {
         {
           name: "red gates stop shipping",
           pattern: /on failure stop with the output/,
+        },
+        {
+          name: "gates that passed on this tree are not run again",
+          pattern:
+            /skip them when the last line of `gates\.md`[\s\S]*this tree's id/,
         },
         {
           name: "a failed verification stops shipping",
@@ -1324,6 +1333,10 @@ test("commands and the reviewer retain their explicit safety gates", () => {
         {
           name: "unlogged plan departures are flagged",
           pattern: /plan\s+departures\s+not\s+logged/,
+        },
+        {
+          name: "review never reruns the gates",
+          pattern: /Never\s+rerun\s+the\s+gates/,
         },
       ],
     },
