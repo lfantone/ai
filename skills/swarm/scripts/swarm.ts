@@ -55,7 +55,8 @@ interface RoleSpec {
 interface KindSpec {
   newSession: string;
   nameFlag?: string;
-  launch(choice: ModelChoice): Launch;
+  readDirFlag?: string;
+  launch(choice: ModelChoice, agent?: string): Launch;
 }
 
 /** How a role's agent starts: native CLI arguments, and variables its tab must have. */
@@ -74,6 +75,18 @@ export interface ModelChoice {
 }
 
 export type Models = Record<Role, ModelChoice>;
+
+/** The repository's own agents the user mapped to roles (`--agent dev=senior-developer`). */
+export type RoleAgents = Partial<Record<Role, string>>;
+
+/**
+ * Workflow commands the repository also defines as its own command or skill, which would run
+ * instead of the catalog's, and the folder of the catalog's command files.
+ */
+export interface Clashes {
+  names: string[];
+  commandsDir: string;
+}
 
 /**
  * The role that runs a phase, the verdict that ends it, the verdict that sends it back to the
@@ -98,6 +111,7 @@ export interface Options {
   models: Models;
   parallel: number;
   publish: boolean;
+  agents: RoleAgents;
 }
 
 export interface Verdict {
@@ -151,6 +165,8 @@ export interface Context {
   kind: Kind;
   env?: Record<string, string>;
   models?: Models;
+  agents?: RoleAgents;
+  clashes?: Clashes | null;
   parent?: string;
 }
 
@@ -166,6 +182,8 @@ interface RunState {
 interface Session extends Context, Deps {
   env: Record<string, string>;
   models: Models;
+  agents: RoleAgents;
+  clashes: Clashes | null;
   run: RunState;
 }
 
@@ -248,9 +266,14 @@ export const OPENCODE_MODELS: Record<string, string> = {
   opus: "github-copilot/claude-opus-5.5",
 };
 
-/** Claude Code takes the model and effort as flags. */
-function claudeLaunch({ model, effort }: ModelChoice): Launch {
-  return { args: ["--model", model, "--effort", effort], env: {} };
+/**
+ * Claude Code takes the model and effort as flags, and the role's agent when the user mapped one.
+ * Any other role turns off the repository's default `agent` setting, which would make every role
+ * that agent.
+ */
+function claudeLaunch({ model, effort }: ModelChoice, agent?: string): Launch {
+  const persona = agent ? ["--agent", agent] : ["--settings", NO_PROJECT_AGENT];
+  return { args: ["--model", model, "--effort", effort, ...persona], env: {} };
 }
 
 /**
@@ -268,7 +291,7 @@ export function opencodeModel({ model, effort }: ModelChoice): string {
 }
 
 export const KINDS: Record<Kind, KindSpec> = {
-  claude: { newSession: "/clear", nameFlag: "-n", launch: claudeLaunch },
+  claude: { newSession: "/clear", nameFlag: "-n", readDirFlag: "--add-dir", launch: claudeLaunch },
   opencode: { newSession: "/new", launch: opencodeLaunch },
 };
 
@@ -283,7 +306,7 @@ export const STAGES: Record<Phase, Stage> = {
 export const USAGE = [
   "usage: swarm <slug> [ticket] [--kind claude|opencode] [--from <phase>] [--rounds <n>]",
   "             [--verify <target>] [--model <role>=<model>]... [--effort <role>=<level>]...",
-  "             [--parallel <n>] [--publish]",
+  "             [--parallel <n>] [--publish] [--agent <role>=<agent>]...",
 ].join("\n");
 
 /** The file in a run's swarm dir where the lead lists the sub-issues of a split. */
@@ -297,6 +320,8 @@ const START_RETRY_MS = 500;
 const START_TIMEOUT_MS = "120000";
 const NEW_SESSION_SETTLE_MS = 1500;
 const PUBLISH_POLL_MS = 30_000;
+const NO_PROJECT_AGENT = JSON.stringify({ agent: "" });
+const AGENT_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const SETTLED_ERRORS = ["agent_prompt_stalled", "timeout"];
 const UNBLOCKED = ["--until", "idle", "--until", "working", "--until", "done"];
 const BUSY_STATUSES = ["working", "blocked"];
@@ -366,6 +391,16 @@ function modelsFrom(models: string[] = [], efforts: string[] = []): Models {
   }, withModels);
 }
 
+/** The roles mapped to the repository's own agents by `--agent role=name`. */
+function agentsFrom(assignments: string[] = []): RoleAgents {
+  return Object.fromEntries(
+    parseAssignments("--agent", assignments).map(function checked([role, name]) {
+      assert.ok(AGENT_NAME_PATTERN.test(name), `--agent ${role}=${name}: invalid agent name`);
+      return [role, name];
+    }),
+  );
+}
+
 /** Tells whether `value` names a pipeline phase. */
 function isPhase(value: string): value is Phase {
   return (PHASES as readonly string[]).includes(value);
@@ -389,6 +424,7 @@ export function parseArgs(argv: string[]): Options {
       effort: { type: "string", multiple: true },
       parallel: { type: "string", default: "3" },
       publish: { type: "boolean", default: false },
+      agent: { type: "string", multiple: true },
     },
   });
   const [slug, ...ticket] = positionals;
@@ -400,6 +436,11 @@ export function parseArgs(argv: string[]): Options {
   assert.ok(isPhase(values.from), `--from must be one of ${PHASES.join(", ")}`);
   assert.ok(Number.isInteger(rounds) && rounds > 0, "--rounds must be a positive integer");
   assert.ok(Number.isInteger(parallel) && parallel > 0, "--parallel must be a positive integer");
+  const agents = agentsFrom(values.agent);
+  assert.ok(
+    values.kind === "claude" || Object.keys(agents).length === 0,
+    "--agent needs --kind claude: OpenCode's TUI cannot start a chosen agent",
+  );
   return {
     slug,
     ticket: ticket.join(" ") || slug,
@@ -410,6 +451,7 @@ export function parseArgs(argv: string[]): Options {
     models: modelsFrom(values.model, values.effort),
     parallel,
     publish: values.publish,
+    agents,
   };
 }
 
@@ -441,6 +483,94 @@ export function commandFor(phase: Phase, { slug, ticket, verify }: Options): str
     case "inspect":
       return "/inspect";
   }
+}
+
+/** The workflow commands a repository could also define, by name. */
+export const WORKFLOW_COMMANDS = [
+  "investigate",
+  "plan",
+  "implement",
+  "verify",
+  "inspect",
+  "publish",
+] as const;
+
+/**
+ * The message that runs a workflow command. When the repository has its own command or skill by
+ * that name, which would run instead, the role is told to follow the catalog's command file.
+ */
+export function commandMessage(command: string, clashes: Clashes | null): string {
+  const [slashName = "", ...args] = command.split(" ");
+  const name = slashName.slice(1);
+  if (!clashes?.names.includes(name)) return command;
+  const file = join(clashes.commandsDir, `${name}.md`);
+  const given = args.length ? `"${args.join(" ")}"` : "nothing";
+  return `Run the workflow command in ${file}, not this repository's own /${name}: read that file and follow it, with ${given} as its arguments ($ARGUMENTS).`;
+}
+
+/** The subagents each role's command starts, which a mapped agent must be allowed to start. */
+const ROLE_SUBAGENTS: Record<Role, string[]> = {
+  po: [],
+  lead: [],
+  dev: ["Machop"],
+  verifier: ["Ditto"],
+  reviewer: ["Mewtwo"],
+};
+
+/** The tools every workflow command uses. */
+const BASE_TOOLS = ["Read", "Write", "Edit", "Bash"];
+
+/** The value of a field in a Markdown file's frontmatter: inline, or a list under it. */
+function frontmatterField(text: string, field: string): string | null {
+  const frontmatter = /^---\n([\s\S]*?)\n---/.exec(text)?.[1] ?? "";
+  const match = new RegExp(`^${field}:(.*)((?:\\n\\s+-.*)*)`, "m").exec(frontmatter);
+  if (!match) return null;
+  const listed = (match[2] ?? "").split("\n").map(function item(line) {
+    return line.replace(/^\s*-\s*/, "").trim();
+  });
+  return [match[1]?.trim() ?? "", ...listed].filter(Boolean).join(", ");
+}
+
+/** A tools field split into its tools, keeping `Agent(a, b)` whole. */
+function splitTools(field: string): string[] {
+  return (field.match(/[^,(]+(?:\([^)]*\))?/g) ?? []).map(function trimmed(tool) {
+    return tool.trim();
+  });
+}
+
+/** The subagents a tools list lets an agent start: null for any, an empty list for none. */
+function allowedSubagents(tools: string[]): string[] | null {
+  const spawner = tools.find(function startsAgents(tool) {
+    return /^(Agent|Task)(\(|$)/.test(tool);
+  });
+  if (!spawner) return [];
+  if (!spawner.includes("(")) return null;
+  return splitTools(spawner.slice(spawner.indexOf("(") + 1, -1));
+}
+
+/**
+ * What keeps a repository agent from running a role's workflow command: a missing definition, or a
+ * `tools:` line without a tool or a subagent the command needs. An agent without `tools:` has all.
+ */
+export function agentProblems(role: Role, agent: string, definition: string | null): string[] {
+  if (definition === null) return [`${role}: no agent named ${agent}`];
+  const field = frontmatterField(definition, "tools");
+  if (field === null) return [];
+  const tools = splitTools(field);
+  const subagents = allowedSubagents(tools);
+  const missing = [
+    ...BASE_TOOLS.filter(function lacks(tool) {
+      return !tools.includes(tool);
+    }),
+    ...(subagents === null
+      ? []
+      : ROLE_SUBAGENTS[role].filter(function lacks(name) {
+          return !subagents.includes(name);
+        })),
+  ];
+  return missing.length
+    ? [`${role}: ${agent} cannot use ${missing.join(", ")}, which its command needs`]
+    : [];
 }
 
 /** One verdict word with its meaning, as the brief lists it. */
@@ -803,14 +933,22 @@ function tabLabel({ slug, parent }: Session, role: Role): string {
 
 /** How a role's agent starts in this session: its kind's arguments and tab variables for its model. */
 function launchFor(session: Session, role: Role): Launch {
-  return KINDS[session.kind].launch(session.models[role]);
+  return KINDS[session.kind].launch(session.models[role], session.agents[role]);
 }
 
-/** The native arguments that start a role's agent: its session name, model, and effort. */
+/**
+ * The native arguments that start a role's agent: its session name, model, effort, and agent, plus
+ * read access to the catalog's command files when the role must follow one of them.
+ */
 function agentArgs(session: Session, role: Role): string[] {
-  const { nameFlag } = KINDS[session.kind];
+  const { nameFlag, readDirFlag } = KINDS[session.kind];
   const name = agentName(session.slug, role);
-  return [...(nameFlag ? [nameFlag, name] : []), ...launchFor(session, role).args];
+  const reads = readDirFlag && session.clashes?.names.length;
+  return [
+    ...(nameFlag ? [nameFlag, name] : []),
+    ...launchFor(session, role).args,
+    ...(reads ? [readDirFlag, session.clashes?.commandsDir ?? ""] : []),
+  ];
 }
 
 /** The variables a role's tab gets: the inherited ones, then those its launch needs. */
@@ -977,7 +1115,9 @@ async function ensureAgent(session: Session, role: Role): Promise<boolean> {
   const name = agentName(session.slug, role);
   if ((await runningAgents(session)).has(name)) return true;
   const pane = await openPane(session, role);
-  session.log(`starting ${name} (${session.kind}, ${describeChoice(session.models[role])})`);
+  const agent = session.agents[role];
+  const as = agent ? `, as ${agent}` : "";
+  session.log(`starting ${name} (${session.kind}, ${describeChoice(session.models[role])}${as})`);
   session.run.started.add(name);
   await startAgent(session, role, pane);
   return false;
@@ -1069,8 +1209,10 @@ async function step(
     await session.sleep(NEW_SESSION_SETTLE_MS);
   }
   await submit(session, role, roleBrief(role, slug, file, Boolean(session.parent)));
-  session.log(`${name} ← ${command}`);
-  await submit(session, role, command, STARTED);
+  const message = commandMessage(command, session.clashes);
+  const via = message === command ? "" : " (from the catalog's file: the repository has its own)";
+  session.log(`${name} ← ${command}${via}`);
+  await submit(session, role, message, STARTED);
   await session.files.write(sent, command);
   return awaitVerdict(session, role, file);
 }
@@ -1086,6 +1228,8 @@ export function createHerdrConductor(context: Context, deps: Partial<Deps> = {})
     ...context,
     env: context.env ?? {},
     models: context.models ?? ROLE_MODELS,
+    agents: context.agents ?? {},
+    clashes: context.clashes ?? null,
     run: { started: new Set(), commanded: false },
   };
   return {
@@ -1211,6 +1355,7 @@ export interface SplitContext {
   workDir: string;
   env: Record<string, string>;
   umbrella: Conductor & Pick<HerdrConductor, "notify">;
+  clashes?: Clashes | null;
   deps?: Partial<Deps>;
   git?: Git;
 }
@@ -1254,6 +1399,8 @@ export function createLanes(context: SplitContext): Lanes {
         kind: options.kind,
         env,
         models: options.models,
+        agents: options.agents,
+        clashes: context.clashes ?? null,
         parent: options.slug,
       },
       deps,
@@ -1353,6 +1500,65 @@ async function resumesSplit(options: Options, workDir: string): Promise<boolean>
   return (await readIfExists(join(workDir, options.slug, "swarm", SUBTASKS_FILE))) !== null;
 }
 
+/** The Claude Code config dir the roles use: the inherited one, or the default. */
+function claudeConfigDir(env: Record<string, string>): string {
+  return env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
+}
+
+/** Where the catalog's command files are installed for a kind. */
+function catalogCommandsDir(kind: Kind, env: Record<string, string>): string {
+  if (kind === "claude") return join(claudeConfigDir(env), "commands");
+  return join(homedir(), ".config", "opencode", "commands");
+}
+
+/** The files in a repository that define its own command or skill called `name`. */
+function projectCommandFiles(kind: Kind, name: string): string[] {
+  if (kind === "claude") return [`.claude/skills/${name}/SKILL.md`, `.claude/commands/${name}.md`];
+  return [`.opencode/commands/${name}.md`, `.opencode/command/${name}.md`];
+}
+
+/** The workflow commands the catalog installed that the repository also defines. */
+async function findClashes(
+  repo: string,
+  kind: Kind,
+  env: Record<string, string>,
+): Promise<Clashes> {
+  const commandsDir = catalogCommandsDir(kind, env);
+  const found = await Promise.all(
+    WORKFLOW_COMMANDS.map(async function clashOf(name): Promise<string[]> {
+      if ((await readIfExists(join(commandsDir, `${name}.md`))) === null) return [];
+      const theirs = await Promise.all(
+        projectCommandFiles(kind, name).map(function read(file) {
+          return readIfExists(join(repo, file));
+        }),
+      );
+      return theirs.some(function exists(text) {
+        return text !== null;
+      })
+        ? [name]
+        : [];
+    }),
+  );
+  return { names: found.flat(), commandsDir };
+}
+
+/** What keeps the mapped agents from their roles: the repository's agent, else the user's. */
+async function checkAgents(
+  agents: RoleAgents,
+  repo: string,
+  env: Record<string, string>,
+): Promise<string[]> {
+  const problems = await Promise.all(
+    (Object.entries(agents) as [Role, string][]).map(async function problemsOf([role, agent]) {
+      const definition =
+        (await readIfExists(join(repo, ".claude", "agents", `${agent}.md`))) ??
+        (await readIfExists(join(claudeConfigDir(env), "agents", `${agent}.md`)));
+      return agentProblems(role, agent, definition);
+    }),
+  );
+  return problems.flat();
+}
+
 /** Runs the conductor from the command line and resolves with the exit code. */
 async function main(argv: string[]): Promise<number> {
   const options = optionsOrUsage(argv);
@@ -1365,6 +1571,18 @@ async function main(argv: string[]): Promise<number> {
   if (!paths) return 2;
   const [repo, workDir] = paths;
   const env = inheritedEnv(process.env);
+  const problems = await checkAgents(options.agents, repo, env);
+  if (problems.length) {
+    console.error(
+      problems
+        .map(function line(problem) {
+          return `swarm: ${problem}`;
+        })
+        .join("\n"),
+    );
+    return 2;
+  }
+  const clashes = await findClashes(repo, options.kind, env);
   const conductor = createHerdrConductor({
     slug: options.slug,
     repo,
@@ -1372,7 +1590,17 @@ async function main(argv: string[]): Promise<number> {
     kind: options.kind,
     env,
     models: options.models,
+    agents: options.agents,
+    clashes,
   });
+  if (clashes.names.length)
+    conductor.log(
+      `this repository has its own ${clashes.names
+        .map(function slash(name) {
+          return `/${name}`;
+        })
+        .join(", ")}: roles follow the catalog's files instead`,
+    );
   conductor.log(
     Object.keys(env).length
       ? `roles inherit ${describeEnv(env)}`
@@ -1385,7 +1613,7 @@ async function main(argv: string[]): Promise<number> {
       : await finish(await runPipeline(options, conductor), options, conductor);
     const { done, message } =
       outcome.status === "split"
-        ? await runSplit({ options, repo, workDir, env, umbrella: conductor })
+        ? await runSplit({ options, repo, workDir, env, clashes, umbrella: conductor })
         : { done: outcome.status === "ready", message: summary(outcome, options.slug) };
     conductor.log(message);
     await conductor.notify(

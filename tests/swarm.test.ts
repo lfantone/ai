@@ -20,6 +20,8 @@ import {
   phaseRecords,
   resumePhase,
   createLanes,
+  agentProblems,
+  commandMessage,
   finish,
   PUBLISHED,
   publishChange,
@@ -53,6 +55,7 @@ const OPTIONS: Options = {
   models: ROLE_MODELS,
   parallel: 3,
   publish: false,
+  agents: {},
 };
 
 const ALL_ROLES = Object.keys(ROLES) as Role[];
@@ -286,6 +289,7 @@ test("parseArgs: turns the command line into options, with defaults", () => {
       models: ROLE_MODELS,
       parallel: 3,
       publish: false,
+      agents: {},
     },
     {
       slug: "logout",
@@ -297,6 +301,7 @@ test("parseArgs: turns the command line into options, with defaults", () => {
       models: ROLE_MODELS,
       parallel: 3,
       publish: false,
+      agents: {},
     },
     {
       slug: "OC-12",
@@ -308,6 +313,7 @@ test("parseArgs: turns the command line into options, with defaults", () => {
       models: ROLE_MODELS,
       parallel: 3,
       publish: false,
+      agents: {},
     },
   ]);
 });
@@ -1652,4 +1658,158 @@ test("lanes: with --publish a finished lane is published from its dev tab", asyn
   assert.equal(outcome.verdict, PUBLISHED);
   assert.equal(promptsTo(herdr.calls, agentName("issue-200", "dev")).at(-1), "/publish issue-200");
   assert.equal(store.get(`${LANE_DIR}/dev.sent`)?.text, "/publish issue-200");
+});
+
+test("parseArgs: --agent maps roles to the repository's agents, for Claude Code only", () => {
+  // Arrange
+  const good = ["OC-1", "--agent", "dev=senior-developer", "--agent", "lead=architect"];
+  const bad = [
+    ["OC-1", "--agent", "boss=architect"],
+    ["OC-1", "--agent", "dev="],
+    ["OC-1", "--agent", "dev=../evil"],
+    ["OC-1", "--kind", "opencode", "--agent", "dev=senior-developer"],
+  ];
+
+  // Act
+  const { agents } = parseArgs(good);
+  const accepted = bad.filter((argv) => {
+    try {
+      parseArgs(argv);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+
+  // Assert
+  assert.deepEqual(agents, { dev: "senior-developer", lead: "architect" });
+  assert.deepEqual(accepted, []);
+});
+
+test("setup: a mapped role starts as its agent, and the others with the repository's default agent off", async () => {
+  // Arrange
+  const herdr = fakeHerdr();
+  const conductor = createHerdrConductor(
+    {
+      slug: "OC-1",
+      repo: "/repo",
+      workDir: "/w",
+      kind: "claude",
+      agents: { dev: "senior-developer" },
+    },
+    herdr.deps,
+  );
+
+  // Act
+  await conductor.ensure("dev");
+  await conductor.ensure("verifier");
+
+  // Assert
+  const [dev, verifier] = callsOf(herdr.calls, "agent", "start");
+  assert.equal(valueAfter(dev ?? [], "--agent"), "senior-developer");
+  assert.equal(valueAfter(dev ?? [], "--settings"), undefined);
+  assert.equal(valueAfter(verifier ?? [], "--agent"), undefined);
+  assert.deepEqual(JSON.parse(valueAfter(verifier ?? [], "--settings") ?? "{}"), { agent: "" });
+});
+
+test("commandMessage: a command the repository also defines points at the catalog's file, with its arguments", () => {
+  // Arrange
+  const clashes = { names: ["verify", "inspect"], commandsDir: "/home/me/.claude/commands" };
+
+  // Act
+  const messages = ["/verify local OC-1", "/inspect", "/plan OC-1"].map((command) =>
+    commandMessage(command, clashes),
+  );
+
+  // Assert
+  assert.ok(messages[0]?.includes("/home/me/.claude/commands/verify.md"));
+  assert.ok(messages[0]?.includes('"local OC-1"'));
+  assert.ok(!messages[0]?.startsWith("/"));
+  assert.ok(messages[1]?.includes("/home/me/.claude/commands/inspect.md"));
+  assert.equal(messages[2], "/plan OC-1");
+  assert.equal(commandMessage("/verify local OC-1", null), "/verify local OC-1");
+});
+
+test("step: sends the catalog's file for a clashing command, and records the command itself", async () => {
+  // Arrange
+  const herdr = fakeHerdr({ onWait: [(files) => files.set(`${DONE_DIR}/verifier.done`, "PASS")] });
+  const clashes = { names: ["verify"], commandsDir: "/c/commands" };
+  const conductor = createHerdrConductor(
+    { slug: "OC-1", repo: "/repo", workDir: "/w", kind: "claude", clashes },
+    herdr.deps,
+  );
+
+  // Act
+  await conductor.step("verifier", "/verify local OC-1");
+
+  // Assert
+  assert.equal(
+    promptsTo(herdr.calls, agentName("OC-1", "verifier")).at(-1),
+    commandMessage("/verify local OC-1", clashes),
+  );
+  assert.equal(herdr.files.get(`${DONE_DIR}/verifier.sent`), "/verify local OC-1");
+});
+
+/** An agent definition with `tools` as its frontmatter tools line, or none when undefined. */
+function agentFile(tools?: string): string {
+  return [
+    "---",
+    "name: someone",
+    ...(tools === undefined ? [] : [`tools: ${tools}`]),
+    "---",
+    "Prompt.",
+  ].join("\n");
+}
+
+test("agentProblems: an agent must exist and allow the tools and subagents its role's command needs", () => {
+  // Arrange
+  const base = "Read, Write, Edit, Bash";
+  const cases: [Role, string | null][] = [
+    ["dev", agentFile()],
+    ["verifier", agentFile(`${base}, Agent`)],
+    ["verifier", agentFile(`${base}, Agent(Ditto, Explore)`)],
+    ["lead", agentFile(`${base}, Agent(expert, ui-ux)`)],
+    ["reviewer", agentFile(`${base}, Agent(expert, ui-ux, architect, Explore)`)],
+    ["dev", agentFile(base)],
+    ["po", agentFile("Read, Grep, Glob")],
+    ["po", "---\nname: listed\ntools:\n  - Read\n  - Write\n  - Edit\n  - Bash\n---\n"],
+    ["dev", null],
+  ];
+
+  // Act
+  const blocked = cases.map(
+    ([role, definition]) => agentProblems(role, "someone", definition).length > 0,
+  );
+
+  // Assert
+  assert.deepEqual(blocked, [false, false, false, false, true, true, true, false, true]);
+});
+
+test("setup: roles that may follow the catalog's files can read their folder, and only then", async () => {
+  // Arrange
+  const clashing = fakeHerdr();
+  const clean = fakeHerdr();
+  const clashes = { names: ["verify"], commandsDir: "/c/commands" };
+
+  // Act
+  await createHerdrConductor(
+    { slug: "OC-1", repo: "/repo", workDir: "/w", kind: "claude", clashes },
+    clashing.deps,
+  ).ensure("verifier");
+  await createHerdrConductor(
+    {
+      slug: "OC-1",
+      repo: "/repo",
+      workDir: "/w",
+      kind: "claude",
+      clashes: { ...clashes, names: [] },
+    },
+    clean.deps,
+  ).ensure("verifier");
+
+  // Assert
+  const [withClash] = callsOf(clashing.calls, "agent", "start");
+  const [without] = callsOf(clean.calls, "agent", "start");
+  assert.equal(valueAfter(withClash ?? [], "--add-dir"), "/c/commands");
+  assert.equal(valueAfter(without ?? [], "--add-dir"), undefined);
 });
