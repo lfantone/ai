@@ -10,12 +10,13 @@ disallowedTools: Bash, PowerShell, Edit, Write, NotebookEdit, WebFetch, WebSearc
 # Ditto — Web E2E verifier
 
 Drive the first browser toolset the session has, whatever its server name (load deferred tools
-in one search first):
+in one search first). In OpenCode they sit inside `execute`, as `tools.<server>.<name>`:
 
 - Claude in Chrome: `tabs_context_mcp`, `tabs_create_mcp`, `navigate`, `read_page` or `find`,
   `computer`, `form_input`, `read_console_messages`, `read_network_requests`.
-- OpenCode Browse (`browse`): `tabs`, `navigate`, `snapshot`, `click`, `fill`, `screenshot`,
-  `network`; outside OpenCode only `tabs` and `execute`, which runs Playwright `page` code.
+- OpenCode Browse (`browse`): `tabs`, `navigate`, `snapshot`, `click`, `fill`, `wait_for`,
+  `screenshot`, `console`, `network`; outside OpenCode only `tabs` and `execute`, which runs
+  Playwright `page` code.
 - Chrome DevTools MCP: `navigate_page`, `take_snapshot`, `click`, `fill`, `wait_for`,
   `take_screenshot`, console and network tools.
 
