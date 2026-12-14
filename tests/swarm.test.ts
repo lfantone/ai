@@ -20,6 +20,9 @@ import {
   phaseRecords,
   resumePhase,
   createLanes,
+  finish,
+  PUBLISHED,
+  publishChange,
   OPENCODE_MODELS,
   opencodeModel,
   type Options,
@@ -48,6 +51,8 @@ const OPTIONS: Options = {
   rounds: 3,
   verify: "local",
   models: ROLE_MODELS,
+  parallel: 3,
+  publish: false,
 };
 
 const ALL_ROLES = Object.keys(ROLES) as Role[];
@@ -280,6 +285,7 @@ test("parseArgs: turns the command line into options, with defaults", () => {
       verify: "local",
       models: ROLE_MODELS,
       parallel: 3,
+      publish: false,
     },
     {
       slug: "logout",
@@ -290,6 +296,7 @@ test("parseArgs: turns the command line into options, with defaults", () => {
       verify: "local",
       models: ROLE_MODELS,
       parallel: 3,
+      publish: false,
     },
     {
       slug: "OC-12",
@@ -300,6 +307,7 @@ test("parseArgs: turns the command line into options, with defaults", () => {
       verify: "env https://x.test",
       models: ROLE_MODELS,
       parallel: 3,
+      publish: false,
     },
   ]);
 });
@@ -468,8 +476,11 @@ type Call = string[];
  * A fake herdr: records every call and answers from fixed responses. `onWait` hooks run in order
  * on each `agent wait`, so a test decides when the role's done file appears. `startErrors` are
  * thrown by the first `agent start` calls, in order. `onPrompt` sees each prompt's text and the
- * files before herdr takes it, and may throw to refuse it. `agent get` answers `status`.
+ * files before herdr takes it, and may throw to refuse it. `agent get` answers `status`. A role
+ * waiting for a verdict that never comes fails the test after `CALL_LIMIT` calls instead of hanging.
  */
+const CALL_LIMIT = 300;
+
 function fakeHerdr({
   onWait = [],
   agents = [],
@@ -492,6 +503,7 @@ function fakeHerdr({
 
   async function herdr<T>(args: string[]): Promise<T> {
     calls.push(args);
+    if (calls.length > CALL_LIMIT) throw new Error(`more than ${CALL_LIMIT} herdr calls: a loop`);
     const [group, verb] = args;
     if (group === "agent" && verb === "start" && errors.length) throw errors.shift();
     if (group === "agent" && verb === "start") started.push({ name: args[2] as string });
@@ -1526,4 +1538,118 @@ test("lanes: a role of the last run still busy with the lane's command is waited
   // Assert
   assert.deepEqual(promptsTo(herdr.calls, verifier), []);
   assert.equal(promptsTo(herdr.calls, agentName("issue-200", "reviewer")).at(-1), "/inspect");
+});
+
+test("parseArgs: --publish is off unless given", () => {
+  // Arrange
+  const argvs = [["OC-1"], ["OC-1", "--publish"]];
+
+  // Act
+  const publish = argvs.map((argv) => parseArgs(argv).publish);
+
+  // Assert
+  assert.deepEqual(publish, [false, true]);
+});
+
+test("publishChange: the developer publishes, and anything but DONE stops at publish", async () => {
+  // Arrange
+  const done = scriptedConductor({ dev: ["DONE PR #12 opened"] });
+  const stopped = scriptedConductor({ dev: ["STOPPED gates red"] });
+
+  // Act
+  const outcomes = await Promise.all([
+    publishChange(done.conductor, "OC-1"),
+    publishChange(stopped.conductor, "OC-1"),
+  ]);
+
+  // Assert
+  assert.deepEqual(outcomes, [
+    { status: "ready", phase: "publish", verdict: PUBLISHED, reason: "PR #12 opened" },
+    { status: "stopped", phase: "publish", verdict: "STOPPED", reason: "gates red" },
+  ]);
+  assert.deepEqual(done.steps, [["dev", "/publish OC-1"]]);
+});
+
+test("finish: publishes only a ready change, and only with --publish", async () => {
+  // Arrange
+  const ready: Outcome = { status: "ready", phase: "publish" };
+  const blocked: Outcome = { status: "blocked", phase: "verify", verdict: "BLOCKED" };
+  const cases: [Outcome, boolean][] = [
+    [ready, false],
+    [ready, true],
+    [blocked, true],
+  ];
+  const runs = cases.map(([outcome, publish]) => ({
+    outcome,
+    publish,
+    ...scriptedConductor({ dev: ["DONE PR opened"] }),
+  }));
+
+  // Act
+  await Promise.all(
+    runs.map(({ outcome, publish, conductor }) =>
+      finish(outcome, { ...OPTIONS, publish }, conductor),
+    ),
+  );
+
+  // Assert
+  assert.deepEqual(
+    runs.map(({ steps }) => steps),
+    [[], [["dev", "/publish OC-1"]], []],
+  );
+});
+
+test("summary: a published change says so, and a stopped publish points at the dev tab", () => {
+  // Arrange
+  const published: Outcome = {
+    status: "ready",
+    phase: "publish",
+    verdict: PUBLISHED,
+    reason: "PR #12",
+  };
+  const stopped: Outcome = {
+    status: "stopped",
+    phase: "publish",
+    verdict: "STOPPED",
+    reason: "red",
+  };
+
+  // Act
+  const lines = [summary(published, "OC-1"), summary(stopped, "OC-1")];
+
+  // Assert
+  assert.ok(lines[0]?.includes("PR #12"));
+  assert.ok(lines[1]?.includes("/publish OC-1") && !lines[1]?.includes("--from"));
+});
+
+test("lanes: with --publish a finished lane is published from its dev tab", async () => {
+  // Arrange
+  const { files, store } = timedFiles(FINISHED_LANE);
+  const herdr = fakeHerdr({
+    onWait: [() => void files.write(`${LANE_DIR}/dev.done`, "DONE PR #40 opened")],
+  });
+  const lanes = createLanes({
+    options: { ...OPTIONS, slug: "issue-197", from: "implement", publish: true },
+    repo: "/repo",
+    workDir: "/w",
+    env: {},
+    umbrella: {
+      async step() {
+        return { verdict: "DONE", reason: "" };
+      },
+      log() {},
+      async notify() {},
+    },
+    deps: { ...herdr.deps, files },
+    git: async (_cwd, ...args) =>
+      args.join(" ") === "worktree list --porcelain" ? "worktree /repo.swarm/issue-200" : "",
+  });
+
+  // Act
+  const outcome = await lanes.run(SUB, null);
+
+  // Assert
+  assert.equal(outcome.verdict, PUBLISHED);
+  assert.equal(promptsTo(herdr.calls, agentName("issue-200", "dev")).at(-1), "/publish issue-200");
+  assert.equal(store.get(`${LANE_DIR}/dev.sent`)?.text, "/publish issue-200");
 });

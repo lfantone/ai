@@ -20,11 +20,13 @@
   in a lane: a git worktree at `<repo>.swarm/<slug>` on branch `swarm/<slug>`, with its own
   `dev`, `verifier`, and `reviewer` tabs (`dev <slug>`), until verify and review both pass.
   Independent lanes run side by side, `--parallel` at once (3). A lane that needs another starts
-  once the user has run `/publish` for that one, on its branch; a failed lane skips its dependents.
+  once that one is published (`/publish`), on its branch; a failed lane skips its dependents.
 - It stops at the first `BLOCKED` or `STOPPED`, or after the last round, and prints the
   `--from` command that resumes.
-- It never runs `/publish`: when review is clean it tells the user to run `/publish <slug>` in
-  the dev tab (in a lane, the lane's dev tab).
+- Without `--publish` it never runs `/publish`: when review is clean it tells the user to run
+  `/publish <slug>` in the dev tab (in a lane, the lane's dev tab). With `--publish`, the user's
+  yes for the run, it sends `/publish <slug>` to that dev tab, which still asks the user once
+  about the commit message.
 
 ## Resuming
 
