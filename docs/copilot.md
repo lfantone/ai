@@ -97,8 +97,8 @@ Valid ids are listed under `model` in `copilot help config`.
 ## Tools
 
 Agents that use only portable built-ins get a least-privilege dual-vocabulary `tools` array
-(CLI `shell`/`write` plus VS Code `runCommands`/`editFiles`). Ditto needs the Chrome DevTools
-MCP, whose server name is installation-specific, so it omits `tools` and Copilot enables all
+(CLI `shell`/`write` plus VS Code `runCommands`/`editFiles`). Ditto needs a browser MCP
+(OpenCode Browse or Chrome DevTools), whose server name is installation-specific, so it omits `tools` and Copilot enables all
 configured tools. See the
 [custom-agent tools reference](https://docs.github.com/en/copilot/reference/custom-agents-configuration#tools).
 

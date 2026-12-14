@@ -1290,6 +1290,27 @@ test("commands and the reviewer retain their explicit safety gates", () => {
       ],
     },
     {
+      file: "agents/ditto.md",
+      requirements: [
+        {
+          name: "Claude in Chrome drives the browser",
+          pattern: /Claude in Chrome:[^\n]*`navigate`/,
+        },
+        {
+          name: "OpenCode Browse drives the browser",
+          pattern: /OpenCode Browse \(`browse`\):[^\n]*`navigate`/,
+        },
+        {
+          name: "Chrome DevTools MCP drives the browser",
+          pattern: /Chrome DevTools MCP:[^\n]*`navigate_page`/,
+        },
+        {
+          name: "no browser blocks at once",
+          pattern: /`blocked: no browser tools` immediately/,
+        },
+      ],
+    },
+    {
       file: "agents/mewtwo.md",
       requirements: [
         {
