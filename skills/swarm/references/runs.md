@@ -55,6 +55,14 @@ last command each role took up in `swarm/<role>.sent`.
 - Roles start in their tab on their first command, so a split run has no idle dev tabs.
 - A command's own `model:` or `effort:` pin wins over its role's while it runs (`/investigate`,
   `/plan`, `/implement` pin theirs). Reused sessions keep the model they started with.
+- A role mapped with `--agent` starts as that agent (`claude --agent`), with `--model` still
+  setting its model; the conductor refuses an agent whose `tools:` line lacks what the role's
+  command needs. Every other role starts with the repository's default `agent` setting turned
+  off, so a project agent such as a product owner doesn't become every role.
+- A repository's own command or skill named like a workflow command (paxis-zero's `/verify` and
+  `/implement`) runs instead of the catalog's. The conductor finds these at startup, logs them,
+  and tells the role to follow the catalog's command file instead, with read access to its
+  folder; that file's `model:` and `effort:` pins then don't apply.
 - OpenCode's TUI has no model flag: each role's tab gets `OPENCODE_CONFIG_CONTENT` with its
   model (tiers map to the GitHub Copilot ids, effort becomes the variant), and OpenCode runs
   `--standalone`, because the shared background service ignores a tab's environment.
