@@ -29,7 +29,8 @@ full model id; `--effort` one of `low`, `medium`, `high`, `xhigh`, `max`.
 
    ```bash
    P=$(herdr pane split --current --direction down --cwd "$PWD" --no-focus \
-     ${CLAUDE_CONFIG_DIR:+--env "CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR"} | jq -r .result.pane.pane_id)
+     ${CLAUDE_CONFIG_DIR:+--env "CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR"} \
+     ${XDG_CONFIG_HOME:+--env "XDG_CONFIG_HOME=$XDG_CONFIG_HOME"} | jq -r .result.pane.pane_id)
    herdr pane run "$P" "node <skill dir>/scripts/swarm.ts <arguments>"
    ```
 

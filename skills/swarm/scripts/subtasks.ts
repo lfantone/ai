@@ -332,10 +332,14 @@ async function gitOrNull(git: Git, cwd: string, ...args: string[]): Promise<stri
   }
 }
 
+/** `git status` that always lists untracked files, whatever `status.showUntrackedFiles` says. */
+const STATUS = ["status", "--porcelain", "--untracked-files=normal"] as const;
+
 /**
  * The branch of a published sub-issue, or null. Published means what `/publish` leaves behind:
- * the branch has an upstream, the tree is clean, and nothing is left to push. A lane branch has no
- * upstream until then.
+ * the branch has an upstream, nothing is left to commit (untracked files included: a new file
+ * nobody added would be missing for the sub-issues built on it), and nothing is left to push. A
+ * lane branch has no upstream until then.
  */
 export async function publishedBranch(
   git: Git,
@@ -347,9 +351,62 @@ export async function publishedBranch(
   const upstream = await gitOrNull(git, path, "rev-parse", "--abbrev-ref", "@{u}");
   if (!upstream) return null;
   const [status, unpushed] = await Promise.all([
-    git(path, "status", "--porcelain"),
+    git(path, ...STATUS),
     git(path, "rev-list", "--count", "@{u}..HEAD"),
   ]);
   if (status !== "" || unpushed !== "0") return null;
   return git(path, "rev-parse", "--abbrev-ref", "HEAD");
+}
+
+/**
+ * The changes that alone keep a pushed sub-issue from counting as published, as `git status`
+ * lines (`?? new.ts`, `M package-lock.json`): it has an upstream and nothing to push, but
+ * something is left uncommitted. Empty otherwise.
+ */
+export async function uncommittedLeft(git: Git, repo: string, slug: string): Promise<string[]> {
+  const path = worktreePath(repo, slug);
+  if (!(await isWorktree(git, repo, path))) return [];
+  if (!(await gitOrNull(git, path, "rev-parse", "--abbrev-ref", "@{u}"))) return [];
+  const [status, unpushed] = await Promise.all([
+    git(path, ...STATUS),
+    git(path, "rev-list", "--count", "@{u}..HEAD"),
+  ]);
+  if (unpushed !== "0") return [];
+  return status
+    .split("\n")
+    .filter(Boolean)
+    .map(function trimmed(line) {
+      return line.trim();
+    });
+}
+
+/**
+ * Tells whether a sub-issue's branch still exists and was pushed: it was pushed with an upstream,
+ * and has nothing left to push, or its remote branch is gone (merged and deleted).
+ */
+export async function branchPushed(git: Git, repo: string, slug: string): Promise<boolean> {
+  const branch = laneBranch(slug);
+  const exists = await gitOrNull(
+    git,
+    repo,
+    "rev-parse",
+    "--verify",
+    "--quiet",
+    `refs/heads/${branch}`,
+  );
+  if (exists === null) return false;
+  if (!(await gitOrNull(git, repo, "config", `branch.${branch}.remote`))) return false;
+  const unpushed = await gitOrNull(git, repo, "rev-list", "--count", `${branch}@{u}..${branch}`);
+  return unpushed === null || unpushed === "0";
+}
+
+/**
+ * Tells whether a sub-issue's worktree, if it still has one, has nothing left to commit. A worktree
+ * git still lists but whose folder is gone (deleted by hand, not yet pruned) has nothing either.
+ */
+export async function worktreeClean(git: Git, repo: string, slug: string): Promise<boolean> {
+  const path = worktreePath(repo, slug);
+  if (!(await isWorktree(git, repo, path))) return true;
+  const status = await gitOrNull(git, path, ...STATUS);
+  return status === null || status === "";
 }

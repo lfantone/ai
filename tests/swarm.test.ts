@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 
@@ -20,6 +23,14 @@ import {
   phaseRecords,
   resumePhase,
   createLanes,
+  checkAgents,
+  PUBLISH_VERDICTS,
+  workingTree,
+  checksPassedSinceFix,
+  defaultAgent,
+  findAgentDefinition,
+  findClashes,
+  readRule,
   agentProblems,
   commandMessage,
   finish,
@@ -75,15 +86,19 @@ function stepOf(phase: (typeof PHASES)[number], options = OPTIONS): Step {
 function scriptedConductor(lines: Partial<Record<Role, string[]>>) {
   const queues = new Map(Object.entries(lines).map(copyQueue));
   const steps: Step[] = [];
+  const settled: [Role, string][] = [];
   const conductor: Conductor = {
     async step(role, command) {
       steps.push([role, command]);
       const line = queues.get(role)?.shift() ?? passOf(role);
       return parseVerdict(line) as Verdict;
     },
+    async settle(role, line) {
+      settled.push([role, line]);
+    },
     log() {},
   };
-  return { conductor, steps };
+  return { conductor, steps, settled };
 }
 
 /** A queue entry whose list the conductor can consume without touching the caller's array. */
@@ -134,6 +149,7 @@ test("runPipeline: a retry verdict sends the phase to the developer and runs it 
     stepOf("inspect"),
     stepOf("implement"),
     stepOf("inspect"),
+    stepOf("verify"),
   ]);
 });
 
@@ -149,13 +165,18 @@ test("runPipeline: review nits go to the developer and the reviewer looks again"
 
   // Assert
   assert.equal(outcome.status, "ready");
-  assert.deepEqual(steps, [stepOf("inspect"), stepOf("implement"), stepOf("inspect")]);
+  assert.deepEqual(steps, [
+    stepOf("inspect"),
+    stepOf("implement"),
+    stepOf("inspect"),
+    stepOf("verify"),
+  ]);
 });
 
 test("runPipeline: nits still open after the last round do not block the change", async () => {
   // Arrange
   const { inspect } = STAGES;
-  const { conductor, steps } = scriptedConductor({
+  const { conductor, steps, settled } = scriptedConductor({
     [inspect.role]: [`${inspect.polish} two nits`, `${inspect.polish} one nit left`],
   });
 
@@ -164,7 +185,71 @@ test("runPipeline: nits still open after the last round do not block the change"
 
   // Assert
   assert.equal(outcome.status, "ready");
-  assert.deepEqual(steps, [stepOf("inspect"), stepOf("implement"), stepOf("inspect")]);
+  assert.deepEqual(steps, [
+    stepOf("inspect"),
+    stepOf("implement"),
+    stepOf("inspect"),
+    stepOf("verify"),
+  ]);
+  assert.deepEqual(
+    settled.map(([role, line]) => [role, parseVerdict(line)?.verdict]),
+    [[inspect.role, inspect.pass]],
+  );
+});
+
+test("runPipeline: a review fix is verified again, within --rounds cycles of one check undoing the other", async () => {
+  // Arrange
+  const { verify, inspect } = STAGES;
+  const settles = scriptedConductor({
+    [inspect.role]: [`${inspect.retry} must-fix`, inspect.pass],
+  });
+  const oneEach = scriptedConductor({
+    [verify.role]: [`${verify.retry} V1`, verify.pass],
+    [inspect.role]: [`${inspect.retry} must-fix`, inspect.pass],
+  });
+  const pingPong = scriptedConductor({
+    [verify.role]: [`${verify.retry} V1`, verify.pass, `${verify.retry} V2`, verify.pass],
+    [inspect.role]: [`${inspect.retry} must-fix`, inspect.pass],
+  });
+
+  // Act
+  const settled = await runPipeline({ ...OPTIONS, from: "inspect" }, settles.conductor);
+  const fixedOnce = await runPipeline({ ...OPTIONS, from: "verify", rounds: 2 }, oneEach.conductor);
+  const exhausted = await runPipeline(
+    { ...OPTIONS, from: "verify", rounds: 2 },
+    pingPong.conductor,
+  );
+
+  // Assert
+  assert.equal(settled.status, "ready");
+  assert.deepEqual(settles.steps.at(-1), stepOf("verify"));
+  assert.equal(fixedOnce.status, "ready");
+  assert.deepEqual(oneEach.steps.at(-1), stepOf("verify"));
+  assert.equal(exhausted.status, "exhausted");
+  assert.equal(exhausted.phase, "inspect");
+});
+
+test("runPipeline: nits in the last cycle are accepted, since their fix could not be checked again", async () => {
+  // Arrange — review passes, a verify fix undoes it (cycle 2 of 2), then review finds only nits.
+  const { verify, inspect } = STAGES;
+  const { conductor, steps, settled } = scriptedConductor({
+    [inspect.role]: [inspect.pass, `${inspect.polish} rename a variable`],
+    [verify.role]: [`${verify.retry} V1`, verify.pass],
+  });
+
+  // Act
+  const outcome = await runPipeline({ ...OPTIONS, from: "inspect", rounds: 2 }, conductor);
+
+  // Assert
+  assert.equal(outcome.status, "ready");
+  assert.deepEqual(steps, [
+    stepOf("inspect"),
+    stepOf("verify"),
+    stepOf("implement"),
+    stepOf("verify"),
+    stepOf("inspect"),
+  ]);
+  assert.equal(settled.length, 1);
 });
 
 test("runPipeline: a phase still failing after the last round ends exhausted with its verdict and reason", async () => {
@@ -482,10 +567,14 @@ type Call = string[];
  * A fake herdr: records every call and answers from fixed responses. `onWait` hooks run in order
  * on each `agent wait`, so a test decides when the role's done file appears. `startErrors` are
  * thrown by the first `agent start` calls, in order. `onPrompt` sees each prompt's text and the
- * files before herdr takes it, and may throw to refuse it. `agent get` answers `status`. A role
+ * files before herdr takes it, and may throw to refuse it. `agent get` answers `status`; `tree`
+ * answers `trees` in turn, then keeps the last. A role
  * waiting for a verdict that never comes fails the test after `CALL_LIMIT` calls instead of hanging.
  */
 const CALL_LIMIT = 300;
+
+/** The git tree the fake checkout is at. */
+const TREE = "tree-1";
 
 function fakeHerdr({
   onWait = [],
@@ -493,14 +582,17 @@ function fakeHerdr({
   startErrors = [],
   onPrompt = () => {},
   status = "idle",
+  trees = [TREE],
 }: {
   onWait?: ((files: Map<string, string>) => void)[];
   agents?: { name: string }[];
   startErrors?: HerdrError[];
   onPrompt?: (text: string, files: Map<string, string>) => void;
   status?: string;
+  trees?: string[];
 } = {}) {
   const calls: Call[] = [];
+  const treeQueue = [...trees];
   const started: { name: string }[] = [];
   const workspaces: { label: string; workspace_id: string }[] = [];
   const waits = [...onWait];
@@ -552,6 +644,9 @@ function fakeHerdr({
       },
       async mkdir() {},
     },
+    async tree() {
+      return treeQueue.length > 1 ? (treeQueue.shift() ?? TREE) : (treeQueue[0] ?? TREE);
+    },
     async sleep() {},
     log() {},
   };
@@ -577,6 +672,14 @@ function startAll(conductor: ReturnType<typeof conductorFor>): Promise<void> {
     (chain, role) => chain.then(() => conductor.ensure(role)),
     Promise.resolve(),
   );
+}
+
+/** The settings a role's start passes with `--settings`, parsed. */
+function settingsOf(call: Call | undefined): {
+  agent?: string;
+  permissions?: { allow?: string[] };
+} {
+  return JSON.parse(valueAfter(call ?? [], "--settings") ?? "{}");
 }
 
 /** The texts submitted to one agent, in order. */
@@ -1141,6 +1244,14 @@ test("resumePhase: a lane resumes where the pipeline left it, in the pipeline's 
       },
     ],
     [
+      "verified again after a review fix",
+      {
+        implement: at(implement.pass, 4),
+        verify: at(verify.pass, 6),
+        inspect: at(inspect.pass, 5),
+      },
+    ],
+    [
       "findings again after a review fix",
       {
         implement: at(implement.pass, 4),
@@ -1197,9 +1308,10 @@ test("resumePhase: a lane resumes where the pipeline left it, in the pipeline's 
     ["verified", "inspect"],
     ["review findings", "implement"],
     ["review findings fixed", "inspect"],
-    ["clean after a review fix", "publish"],
+    ["clean after a review fix", "verify"],
     ["review nits", "implement"],
     ["review nits fixed", "inspect"],
+    ["verified again after a review fix", "publish"],
     ["findings again after a review fix", "implement"],
     ["clean", "publish"],
     ["implemented again after a clean review", "verify"],
@@ -1403,6 +1515,36 @@ function timedFiles(seed: [string, string, number][] = []) {
   return { files, store };
 }
 
+/**
+ * A fake git for issue-200's lane. `worktree` says whether its worktree exists; `pushed` makes its
+ * branch exist, pushed with nothing to push; `upstream: false` then means its remote branch is
+ * gone (merged and deleted); `status` is its worktree's
+ * `git status --porcelain`. Throws after many calls, so a polling loop fails instead of hanging.
+ */
+function laneGit({ worktree = true, pushed = false, upstream = pushed, status = "" } = {}) {
+  const calls = { count: 0 };
+  return async function git(_cwd: string, ...args: string[]): Promise<string> {
+    calls.count += 1;
+    if (calls.count > CALL_LIMIT) throw new Error("fake git called in a loop");
+    const command = args.join(" ");
+    if (command === "worktree list --porcelain")
+      return ["worktree /repo", ...(worktree ? ["worktree /repo.swarm/issue-200"] : [])].join(
+        "\n\n",
+      );
+    if (command.startsWith("config branch.")) return pushed ? "origin" : "";
+    if (command.startsWith("rev-parse --verify")) {
+      if (!pushed) throw new Error("no such branch");
+      return "abc";
+    }
+    if (command.includes("@{u}") && !upstream) throw new Error("no upstream");
+    if (command.startsWith("rev-parse --abbrev-ref @{u}")) return "origin/swarm/issue-200";
+    if (command.startsWith("rev-list --count")) return "0";
+    if (command === "status --porcelain --untracked-files=normal") return status;
+    if (command === "rev-parse --abbrev-ref HEAD") return "swarm/issue-200";
+    return "";
+  };
+}
+
 const LANE_DIR = "/w/issue-200/swarm";
 const LANE_VERIFY = "/verify local issue-200";
 
@@ -1411,7 +1553,9 @@ const FINISHED_LANE: [string, string, number][] = [
   [`${LANE_DIR}/dev.done`, "DONE 3 units", 1],
   [`${LANE_DIR}/verifier.done`, "PASS all", 2],
   [`${LANE_DIR}/verifier.sent`, LANE_VERIFY, 2],
+  [`${LANE_DIR}/verifier.tree`, TREE, 2],
   [`${LANE_DIR}/reviewer.done`, "CLEAN", 3],
+  [`${LANE_DIR}/reviewer.tree`, TREE, 3],
 ];
 
 /**
@@ -1421,6 +1565,8 @@ const FINISHED_LANE: [string, string, number][] = [
 function laneHarness({
   seed = [],
   worktree = true,
+  pushed = false,
+  upstream = pushed,
   from = "implement" as Options["from"],
   agents = [] as { name: string }[],
   status = "idle",
@@ -1433,10 +1579,7 @@ function laneHarness({
     status,
     onWait: onWait.map(() => () => void hooks.shift()?.(files)),
   });
-  const git = async (_cwd: string, ...args: string[]) =>
-    args.join(" ") === "worktree list --porcelain"
-      ? ["worktree /repo", ...(worktree ? ["worktree /repo.swarm/issue-200"] : [])].join("\n\n")
-      : "";
+  const git = laneGit({ worktree, pushed, upstream });
   const lanes = createLanes({
     options: { ...OPTIONS, slug: "issue-197", from },
     repo: "/repo",
@@ -1632,7 +1775,7 @@ test("lanes: with --publish a finished lane is published from its dev tab", asyn
   // Arrange
   const { files, store } = timedFiles(FINISHED_LANE);
   const herdr = fakeHerdr({
-    onWait: [() => void files.write(`${LANE_DIR}/dev.done`, "DONE PR #40 opened")],
+    onWait: [() => void files.write(`${LANE_DIR}/publish.done`, "DONE PR #40 opened")],
   });
   const lanes = createLanes({
     options: { ...OPTIONS, slug: "issue-197", from: "implement", publish: true },
@@ -1647,8 +1790,7 @@ test("lanes: with --publish a finished lane is published from its dev tab", asyn
       async notify() {},
     },
     deps: { ...herdr.deps, files },
-    git: async (_cwd, ...args) =>
-      args.join(" ") === "worktree list --porcelain" ? "worktree /repo.swarm/issue-200" : "",
+    git: laneGit({ pushed: true }),
   });
 
   // Act
@@ -1657,7 +1799,8 @@ test("lanes: with --publish a finished lane is published from its dev tab", asyn
   // Assert
   assert.equal(outcome.verdict, PUBLISHED);
   assert.equal(promptsTo(herdr.calls, agentName("issue-200", "dev")).at(-1), "/publish issue-200");
-  assert.equal(store.get(`${LANE_DIR}/dev.sent`)?.text, "/publish issue-200");
+  assert.equal(store.get(`${LANE_DIR}/publish.sent`)?.text, "/publish issue-200");
+  assert.equal(store.get(`${LANE_DIR}/dev.done`)?.text, "DONE 3 units");
 });
 
 test("parseArgs: --agent maps roles to the repository's agents, for Claude Code only", () => {
@@ -1686,35 +1829,44 @@ test("parseArgs: --agent maps roles to the repository's agents, for Claude Code 
   assert.deepEqual(accepted, []);
 });
 
-test("setup: a mapped role starts as its agent, and the others with the repository's default agent off", async () => {
+test("setup: a mapped role starts as its agent; the others turn a default agent off only when one is set", async () => {
   // Arrange
-  const herdr = fakeHerdr();
-  const conductor = createHerdrConductor(
-    {
-      slug: "OC-1",
-      repo: "/repo",
-      workDir: "/w",
-      kind: "claude",
-      agents: { dev: "senior-developer" },
-    },
-    herdr.deps,
-  );
+  const withDefault = fakeHerdr();
+  const withoutDefault = fakeHerdr();
+  const context = {
+    slug: "OC-1",
+    repo: "/repo",
+    workDir: "/w",
+    kind: "claude" as const,
+    agents: { dev: "senior-developer" },
+  };
 
   // Act
+  const conductor = createHerdrConductor(
+    { ...context, defaultAgent: "product-owner" },
+    withDefault.deps,
+  );
   await conductor.ensure("dev");
   await conductor.ensure("verifier");
+  await createHerdrConductor(context, withoutDefault.deps).ensure("verifier");
 
   // Assert
-  const [dev, verifier] = callsOf(herdr.calls, "agent", "start");
+  const [dev, verifier] = callsOf(withDefault.calls, "agent", "start");
+  const [plain] = callsOf(withoutDefault.calls, "agent", "start");
   assert.equal(valueAfter(dev ?? [], "--agent"), "senior-developer");
-  assert.equal(valueAfter(dev ?? [], "--settings"), undefined);
+  assert.equal(settingsOf(dev).agent, undefined);
   assert.equal(valueAfter(verifier ?? [], "--agent"), undefined);
-  assert.deepEqual(JSON.parse(valueAfter(verifier ?? [], "--settings") ?? "{}"), { agent: "" });
+  assert.equal(settingsOf(verifier).agent, "");
+  assert.equal(plain?.includes("--settings"), false);
 });
 
 test("commandMessage: a command the repository also defines points at the catalog's file, with its arguments", () => {
   // Arrange
-  const clashes = { names: ["verify", "inspect"], commandsDir: "/home/me/.claude/commands" };
+  const clashes = {
+    names: ["verify", "inspect"],
+    commandsDir: "/home/me/.claude/commands",
+    readable: ["/home/me/.claude/commands"],
+  };
 
   // Act
   const messages = ["/verify local OC-1", "/inspect", "/plan OC-1"].map((command) =>
@@ -1733,7 +1885,7 @@ test("commandMessage: a command the repository also defines points at the catalo
 test("step: sends the catalog's file for a clashing command, and records the command itself", async () => {
   // Arrange
   const herdr = fakeHerdr({ onWait: [(files) => files.set(`${DONE_DIR}/verifier.done`, "PASS")] });
-  const clashes = { names: ["verify"], commandsDir: "/c/commands" };
+  const clashes = { names: ["verify"], commandsDir: "/c/commands", readable: ["/c/commands"] };
   const conductor = createHerdrConductor(
     { slug: "OC-1", repo: "/repo", workDir: "/w", kind: "claude", clashes },
     herdr.deps,
@@ -1761,9 +1913,9 @@ function agentFile(tools?: string): string {
   ].join("\n");
 }
 
-test("agentProblems: an agent must exist and allow the tools and subagents its role's command needs", () => {
+test("agentProblems: an agent must allow the tools and subagents its role's command needs", () => {
   // Arrange
-  const base = "Read, Write, Edit, Bash";
+  const base = "Read, Write, Edit, Bash, Skill";
   const cases: [Role, string | null][] = [
     ["dev", agentFile()],
     ["verifier", agentFile(`${base}, Agent`)],
@@ -1772,7 +1924,7 @@ test("agentProblems: an agent must exist and allow the tools and subagents its r
     ["reviewer", agentFile(`${base}, Agent(expert, ui-ux, architect, Explore)`)],
     ["dev", agentFile(base)],
     ["po", agentFile("Read, Grep, Glob")],
-    ["po", "---\nname: listed\ntools:\n  - Read\n  - Write\n  - Edit\n  - Bash\n---\n"],
+    ["po", "---\nname: listed\ntools:\n  - Read\n  - Write\n  - Edit\n  - Bash\n  - Skill\n---\n"],
     ["dev", null],
   ];
 
@@ -1782,14 +1934,18 @@ test("agentProblems: an agent must exist and allow the tools and subagents its r
   );
 
   // Assert
-  assert.deepEqual(blocked, [false, false, false, false, true, true, true, false, true]);
+  assert.deepEqual(blocked, [false, false, false, false, true, true, true, false, false]);
 });
 
-test("setup: roles that may follow the catalog's files can read their folder, and only then", async () => {
+test("setup: roles that may follow the catalog's files may read their folders, without adding them", async () => {
   // Arrange
   const clashing = fakeHerdr();
   const clean = fakeHerdr();
-  const clashes = { names: ["verify"], commandsDir: "/c/commands" };
+  const clashes = {
+    names: ["verify"],
+    commandsDir: "/home/me/.claude-other/commands",
+    readable: ["/home/me/.claude-other/commands", "/home/me/.claude/commands"],
+  };
 
   // Act
   await createHerdrConductor(
@@ -1810,6 +1966,652 @@ test("setup: roles that may follow the catalog's files can read their folder, an
   // Assert
   const [withClash] = callsOf(clashing.calls, "agent", "start");
   const [without] = callsOf(clean.calls, "agent", "start");
-  assert.equal(valueAfter(withClash ?? [], "--add-dir"), "/c/commands");
-  assert.equal(valueAfter(without ?? [], "--add-dir"), undefined);
+  assert.deepEqual(settingsOf(withClash).permissions?.allow, clashes.readable.map(readRule));
+  assert.equal(settingsOf(without).permissions, undefined);
+  assert.equal(withClash?.includes("--add-dir"), false);
+});
+
+test("settle: replaces the role's last verdict, so a rerun reads the conductor's decision", async () => {
+  // Arrange
+  const herdr = fakeHerdr();
+  herdr.files.set(`${DONE_DIR}/reviewer.done`, "NITS two nits");
+
+  // Act
+  await conductorFor(herdr).settle?.("reviewer", "CLEAN nits accepted after the last round");
+
+  // Assert
+  assert.equal(
+    parseVerdict(herdr.files.get(`${DONE_DIR}/reviewer.done`) ?? null)?.verdict,
+    "CLEAN",
+  );
+});
+
+/** A fake reader over a map of files. */
+function readerOf(files: Record<string, string>) {
+  return async (file: string) => files[file] ?? null;
+}
+
+test("findClashes: only a project command or skill that differs from the catalog's is a clash", async () => {
+  // Arrange
+  const env = { CLAUDE_CONFIG_DIR: "/cfg" };
+  const read = readerOf({
+    "/cfg/commands/verify.md": "catalog verify",
+    "/cfg/commands/plan.md": "catalog plan",
+    "/cfg/commands/implement.md": "catalog implement",
+    "/repo/.claude/skills/verify/SKILL.md": "project quality suite",
+    "/repo/.claude/commands/plan.md": "catalog plan",
+    "/repo/.claude/commands/publish.md": "project publish",
+  });
+
+  // Act
+  const { names, commandsDir } = await findClashes("/repo", "claude", env, read);
+
+  // Assert
+  assert.deepEqual(names, ["verify"]);
+  assert.equal(commandsDir, "/cfg/commands");
+});
+
+test("defaultAgent: the agent the settings make every session, local first, or none", async () => {
+  // Arrange
+  const env = { CLAUDE_CONFIG_DIR: "/cfg" };
+  const cases = [
+    readerOf({ "/repo/.claude/settings.json": JSON.stringify({ agent: "product-owner" }) }),
+    readerOf({
+      "/repo/.claude/settings.json": JSON.stringify({ agent: "product-owner" }),
+      "/repo/.claude/settings.local.json": JSON.stringify({ agent: "architect" }),
+    }),
+    readerOf({ "/cfg/settings.json": JSON.stringify({ agent: "mine" }) }),
+    readerOf({ "/repo/.claude/settings.json": JSON.stringify({ permissions: {} }) }),
+    readerOf({ "/repo/.claude/settings.json": "not json" }),
+  ];
+
+  // Act
+  const agents = await Promise.all(cases.map((read) => defaultAgent("/repo", env, read)));
+
+  // Assert
+  assert.deepEqual(agents, ["product-owner", "architect", "mine", null, null]);
+});
+
+test("findAgentDefinition: finds an agent by its name line, in subfolders too, not by file name", async () => {
+  // Arrange
+  const root = await mkdtemp(join(tmpdir(), "swarm-agents-"));
+  await mkdir(join(root, "team"), { recursive: true });
+  await writeFile(join(root, "team", "senior_dev.md"), "---\nname: senior-developer\n---\nBuilds.");
+  await writeFile(join(root, "foo.md"), "---\nname: bar\n---\nOther.");
+
+  // Act
+  const [byName, byFileName, missing] = await Promise.all([
+    findAgentDefinition([join(root, "absent"), root], "senior-developer"),
+    findAgentDefinition([root], "foo"),
+    findAgentDefinition([root], "nobody"),
+  ]);
+
+  // Assert
+  assert.ok(byName?.includes("Builds."));
+  assert.equal(byFileName, null);
+  assert.equal(missing, null);
+});
+
+test("runPipeline: checks that passed since the last fix are skipped, but only when the run starts at a check", async () => {
+  // Arrange
+  const fromInspect = scriptedConductor({});
+  const trusted = scriptedConductor({});
+  const fromImplement = scriptedConductor({});
+
+  // Act
+  await runPipeline({ ...OPTIONS, from: "inspect" }, fromInspect.conductor);
+  await runPipeline({ ...OPTIONS, from: "inspect" }, trusted.conductor, ["verify"]);
+  await runPipeline({ ...OPTIONS, from: "implement" }, fromImplement.conductor, [
+    "verify",
+    "inspect",
+  ]);
+
+  // Assert
+  assert.deepEqual(fromInspect.steps, [stepOf("inspect"), stepOf("verify")]);
+  assert.deepEqual(trusted.steps, [stepOf("inspect")]);
+  assert.deepEqual(fromImplement.steps, [stepOf("implement"), stepOf("verify"), stepOf("inspect")]);
+});
+
+test("checksPassedSinceFix: lists verify and review only when they passed after the last fix", () => {
+  // Arrange
+  const { implement, verify, inspect } = STAGES;
+  const cases: LaneRecords[] = [
+    { implement: at(implement.pass, 1), verify: at(verify.pass, 2), inspect: at(inspect.pass, 3) },
+    { implement: at(implement.pass, 4), verify: at(verify.pass, 2), inspect: at(inspect.pass, 5) },
+    { implement: at(implement.pass, 4), verify: at(verify.pass, 2), inspect: at(inspect.pass, 3) },
+    { implement: at(implement.pass, 1), verify: at(verify.pass, 2, "/verify staging issue-200") },
+  ];
+
+  // Act
+  const passed = cases.map((records) => checksPassedSinceFix(records, VERIFY));
+
+  // Assert
+  assert.deepEqual(passed, [["verify", "inspect"], ["inspect"], [], []]);
+});
+
+test("parseArgs: --agent accepts a plugin's namespaced agent", () => {
+  // Arrange
+  const argv = ["OC-1", "--agent", "dev=acme-toolkit:senior-dev"];
+
+  // Act
+  const { agents } = parseArgs(argv);
+
+  // Assert
+  assert.deepEqual(agents, { dev: "acme-toolkit:senior-dev" });
+});
+
+test("agentProblems: reads every YAML form of tools, with comments and several Agent entries, and disallowedTools takes tools away", () => {
+  // Arrange
+  const definition = (lines: string) => `---\nname: a\n${lines}\n---\nPrompt.`;
+  const cases: [Role, string][] = [
+    ["po", "tools: [Read, Write, Edit, Bash, Skill]"],
+    ["po", 'tools: "Read, Write, Edit, Bash, Skill"'],
+    ["po", "tools:\n- Read\n- Write\n- Edit\n- Bash\n- Skill"],
+    ["dev", 'tools: ["Read", "Write", "Edit", "Bash", "Skill", "Agent(Machop)"]'],
+    ["verifier", "disallowedTools: Agent(Explore)"],
+    ["po", "tools: Read, Write, Edit, Bash, Skill # least privilege"],
+    ["verifier", "tools: Read, Write, Edit, Bash, Skill, Agent(Explore), Agent(Ditto)"],
+    ["verifier", "disallowedTools: Bash, Agent"],
+    ["verifier", "disallowedTools: Agent(Ditto)"],
+    ["verifier", "disallowedTools: Agent(Explore), Agent(Ditto)"],
+    ["po", "tools: [Read, Grep]"],
+    ["po", "tools: Read, Write, Edit, Bash"],
+  ];
+
+  // Act
+  const blocked = cases.map(
+    ([role, lines]) => agentProblems(role, "a", definition(lines)).length > 0,
+  );
+
+  // Assert
+  assert.deepEqual(blocked, [
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+  ]);
+});
+
+test("lanes: a lane whose /publish stops still counts as finished, so its dependents wait for a manual /publish", async () => {
+  // Arrange
+  const { files } = timedFiles(FINISHED_LANE);
+  const herdr = fakeHerdr({
+    onWait: [() => void files.write(`${LANE_DIR}/publish.done`, "STOPPED gates red")],
+  });
+  const lanes = createLanes({
+    options: { ...OPTIONS, slug: "issue-197", from: "implement", publish: true },
+    repo: "/repo",
+    workDir: "/w",
+    env: {},
+    umbrella: {
+      async step() {
+        return { verdict: "DONE", reason: "" };
+      },
+      log() {},
+      async notify() {},
+    },
+    deps: { ...herdr.deps, files },
+    git: laneGit({ pushed: false }),
+  });
+
+  // Act
+  const outcome = await lanes.run(SUB, null);
+
+  // Assert
+  assert.equal(outcome.status, "ready");
+  assert.ok(
+    callsOf(herdr.calls, "notification", "show").some((call) =>
+      call.join(" ").includes("/publish issue-200"),
+    ),
+  );
+});
+
+test("lanes: a lane resumed at verify after a clean review is not reviewed again", async () => {
+  // Arrange
+  const { lanes, herdr } = laneHarness({
+    seed: [
+      [`${LANE_DIR}/verifier.done`, "PASS", 2],
+      [`${LANE_DIR}/verifier.sent`, LANE_VERIFY, 2],
+      [`${LANE_DIR}/dev.done`, "DONE", 4],
+      [`${LANE_DIR}/reviewer.done`, "CLEAN", 5],
+      [`${LANE_DIR}/reviewer.tree`, TREE, 5],
+    ],
+    onWait: [async (files) => files.write(`${LANE_DIR}/verifier.done`, "PASS")],
+  });
+
+  // Act
+  const outcome = await lanes.run(SUB, null);
+
+  // Assert
+  assert.equal(outcome.status, "ready");
+  assert.equal(promptsTo(herdr.calls, agentName("issue-200", "verifier")).at(-1), LANE_VERIFY);
+  assert.deepEqual(promptsTo(herdr.calls, agentName("issue-200", "reviewer")), []);
+});
+
+test("lanes: a lane the conductor published counts as published at once, for the lanes after it", async () => {
+  // Arrange
+  const { files } = timedFiles(FINISHED_LANE);
+  const herdr = fakeHerdr({
+    onWait: [() => void files.write(`${LANE_DIR}/publish.done`, "DONE PR #40 opened")],
+  });
+  const lanes = createLanes({
+    options: { ...OPTIONS, slug: "issue-197", from: "implement", publish: true },
+    repo: "/repo",
+    workDir: "/w",
+    env: {},
+    umbrella: {
+      async step() {
+        return { verdict: "DONE", reason: "" };
+      },
+      log() {},
+      async notify() {},
+    },
+    deps: { ...herdr.deps, files },
+    git: laneGit({ pushed: true }),
+  });
+
+  // Act
+  await lanes.run(SUB, null);
+  const branch = await lanes.awaitPublish(SUB);
+
+  // Assert
+  assert.equal(branch, "swarm/issue-200");
+});
+
+test("lanes: a lane the conductor published in an earlier run counts as published after its remote branch is gone, unless fixed since", async () => {
+  // Arrange
+  const published = laneHarness({
+    seed: [...FINISHED_LANE, [`${LANE_DIR}/publish.done`, "DONE PR #40 opened", 6]],
+    pushed: true,
+    upstream: false,
+  });
+  const fixedSince = laneHarness({
+    pushed: true,
+    upstream: false,
+    seed: [
+      ...FINISHED_LANE,
+      [`${LANE_DIR}/publish.done`, "DONE PR #40 opened", 6],
+      [`${LANE_DIR}/dev.done`, "DONE new unit", 7],
+    ],
+  });
+  const stopped = laneHarness({
+    pushed: true,
+    upstream: false,
+    seed: [...FINISHED_LANE, [`${LANE_DIR}/publish.done`, "STOPPED gates red", 6]],
+  });
+  const neverPushed = laneHarness({
+    seed: [...FINISHED_LANE, [`${LANE_DIR}/publish.done`, "DONE gates red, see output", 6]],
+  });
+
+  // Act
+  const branches = await Promise.all(
+    [published, fixedSince, stopped, neverPushed].map(({ lanes }) => lanes.published(SUB)),
+  );
+
+  // Assert
+  assert.deepEqual(branches, ["swarm/issue-200", null, null, null]);
+});
+
+test("checksPassedSinceFix: a check given on another tree, edited by hand since, no longer counts", () => {
+  // Arrange
+  const { implement, verify, inspect } = STAGES;
+  const records = (tree?: string): LaneRecords => ({
+    implement: at(implement.pass, 1),
+    verify: { ...at(verify.pass, 2), ...(tree ? { tree } : {}) },
+    inspect: { ...at(inspect.pass, 3), ...(tree ? { tree } : {}) },
+  });
+
+  // Act
+  const passed = [
+    checksPassedSinceFix(records("t1"), VERIFY, "t1"),
+    checksPassedSinceFix(records("t1"), VERIFY, "t2"),
+    checksPassedSinceFix(records(), VERIFY, "t1"),
+    checksPassedSinceFix(records("t1"), VERIFY, ""),
+  ];
+  const resumed = [
+    resumePhase(records("t1"), VERIFY, "t1"),
+    resumePhase(records("t1"), VERIFY, "t2"),
+  ];
+
+  // Assert
+  assert.deepEqual(passed, [["verify", "inspect"], [], [], []]);
+  assert.deepEqual(resumed, ["publish", "verify"]);
+});
+
+test("step: records the tree each verdict was given on", async () => {
+  // Arrange
+  const herdr = fakeHerdr({ onWait: [(files) => files.set(`${DONE_DIR}/verifier.done`, "PASS")] });
+  herdr.files.set(`${DONE_DIR}/verifier.tree`, "stale");
+
+  // Act
+  await conductorFor(herdr).step("verifier", "/verify local OC-1");
+
+  // Assert
+  assert.equal(herdr.files.get(`${DONE_DIR}/verifier.tree`), TREE);
+});
+
+test("workingTree: changes with any edit, tracked or untracked, and stages nothing", async () => {
+  // Arrange
+  const repo = await mkdtemp(join(tmpdir(), "swarm-tree-repo-"));
+  const run = (...args: string[]) =>
+    execFileSync("git", ["-C", repo, "-c", "user.email=t@t", "-c", "user.name=t", ...args], {
+      encoding: "utf8",
+    });
+  run("init", "-q");
+  await writeFile(join(repo, "a.txt"), "one\n");
+  run("add", "a.txt");
+  run("commit", "-q", "-m", "init");
+
+  // Act
+  const clean = await workingTree(repo);
+  await writeFile(join(repo, "a.txt"), "two\n");
+  const edited = await workingTree(repo);
+  await writeFile(join(repo, "b.txt"), "new\n");
+  const untracked = await workingTree(repo);
+
+  // Assert
+  assert.equal(clean, run("rev-parse", "HEAD^{tree}").trim());
+  assert.equal(new Set([clean, edited, untracked]).size, 3);
+  assert.equal(run("diff", "--cached", "--name-only"), "");
+});
+
+test("agentProblems: list comments and blank lines, an empty tools (inherit all), and CRLF files read right", () => {
+  // Arrange
+  const crlf = ["---", "name: a", "tools: Read, Write, Edit, Bash, Skill", "---", "Prompt."].join(
+    "\r\n",
+  );
+  const cases = [
+    "---\nname: a\ntools:\n  - Read\n  # files\n  - Write\n\n  - Edit\n  - Bash\n  - Skill\nmodel: opus\n---\n",
+    "---\nname: a\ntools:\nmodel: opus\n---\n",
+    "---\nname: a\ntools: ~\n---\n",
+    crlf,
+    "---\nname: a\ntools: []\n---\n",
+    ["---", "name: a", "tools: Read, Write", "---"].join("\r\n"),
+  ];
+
+  // Act
+  const blocked = cases.map((definition) => agentProblems("po", "a", definition).length > 0);
+
+  // Assert
+  assert.deepEqual(blocked, [false, false, false, false, true, true]);
+});
+
+test("lanes: a lane edited by hand since its checks passed is checked again before it is ready", async () => {
+  // Arrange
+  const stale = FINISHED_LANE.map(([file, text, time]): [string, string, number] =>
+    file.endsWith(".tree") ? [file, "tree-before-edit", time] : [file, text, time],
+  );
+  const { lanes, herdr } = laneHarness({
+    seed: stale,
+    onWait: [
+      async (files) => files.write(`${LANE_DIR}/verifier.done`, "PASS"),
+      async (files) => files.write(`${LANE_DIR}/reviewer.done`, "CLEAN"),
+    ],
+  });
+
+  // Act
+  const outcome = await lanes.run(SUB, null);
+
+  // Assert
+  assert.equal(outcome.status, "ready");
+  assert.equal(promptsTo(herdr.calls, agentName("issue-200", "verifier")).at(-1), LANE_VERIFY);
+  assert.equal(promptsTo(herdr.calls, agentName("issue-200", "reviewer")).at(-1), "/inspect");
+});
+
+test("step: a publish gets its own verdict meanings in the brief, not the dev's", async () => {
+  // Arrange
+  const herdr = fakeHerdr({
+    onWait: [(files) => files.set(`${DONE_DIR}/publish.done`, "DONE PR #9")],
+  });
+
+  // Act
+  await conductorFor(herdr).step("dev", "/publish OC-1", undefined, "publish");
+
+  // Assert
+  const brief = promptsTo(herdr.calls, agentName("OC-1", "dev")).find((text) =>
+    text.startsWith("You are"),
+  );
+  assert.ok(brief?.includes(PUBLISH_VERDICTS.DONE ?? "?"));
+  assert.ok(brief?.includes(`${DONE_DIR}/publish.done`));
+  assert.ok(!brief?.includes(ROLES.dev.verdicts.DONE ?? "?"));
+});
+
+test("lanes: a pushed lane held back only by uncommitted changes tells the user once, then counts when they are gone", async () => {
+  // Arrange
+  const notes: string[] = [];
+  const state = { status: " M package-lock.json\n?? src/new.ts", sleeps: 0 };
+  const base = laneGit({ pushed: true });
+  const git = async (cwd: string, ...args: string[]) =>
+    args.join(" ") === "status --porcelain --untracked-files=normal"
+      ? state.status
+      : base(cwd, ...args);
+  const herdr = fakeHerdr();
+  const lanes = createLanes({
+    options: { ...OPTIONS, slug: "issue-197", from: "implement" },
+    repo: "/repo",
+    workDir: "/w",
+    env: {},
+    umbrella: {
+      async step() {
+        return { verdict: "DONE", reason: "" };
+      },
+      log() {},
+      async notify(title, body) {
+        notes.push(`${title} ${body}`);
+      },
+    },
+    deps: {
+      ...herdr.deps,
+      async sleep() {
+        state.sleeps += 1;
+        if (state.sleeps === 3) state.status = "";
+      },
+    },
+    git,
+  });
+
+  // Act
+  const branch = await lanes.awaitPublish(SUB);
+
+  // Assert
+  assert.equal(branch, "swarm/issue-200");
+  assert.equal(notes.length, 1);
+  assert.ok(notes[0]?.includes("src/new.ts"));
+  assert.ok(notes[0]?.includes("package-lock.json"));
+});
+
+test("agentProblems: values folded onto more lines and > or | blocks read whole", () => {
+  // Arrange
+  const definition = (lines: string) => `---\nname: a\n${lines}\nmodel: opus\n---\nPrompt.`;
+  const cases = [
+    "tools: Read, Write, Edit,\n  Bash, Skill",
+    "tools: >-\n  Read, Write, Edit, Bash, Skill",
+    "tools: |\n  Read, Write, Edit, Bash, Skill",
+    'tools: "Read, Write,\n  Edit, Bash, Skill"',
+    "tools: Read, Write,\n  Edit",
+  ];
+
+  // Act
+  const blocked = cases.map((lines) => agentProblems("po", "a", definition(lines)).length > 0);
+
+  // Assert
+  assert.deepEqual(blocked, [false, false, false, false, true]);
+});
+
+test("checkAgents: tool problems and unknown agents are warnings, never a refusal", async () => {
+  // Arrange
+  const repo = await mkdtemp(join(tmpdir(), "swarm-check-"));
+  await mkdir(join(repo, ".claude", "agents"), { recursive: true });
+  await writeFile(
+    join(repo, ".claude", "agents", "architect.md"),
+    "---\nname: architect\ntools: Read, Write, Edit, Bash, Skill, Agent(expert)\n---\n",
+  );
+
+  // Act
+  const warnings = await checkAgents({ reviewer: "architect", dev: "plugin:senior-dev" }, repo, {
+    CLAUDE_CONFIG_DIR: join(repo, "no-config"),
+  });
+
+  // Assert
+  assert.equal(warnings.length, 2);
+  assert.ok(warnings.some((warning) => warning.includes("Mewtwo")));
+  assert.ok(warnings.some((warning) => warning.includes("plugin:senior-dev")));
+});
+
+test("setup: an OpenCode role that may follow the catalog's files is allowed to read their folder", async () => {
+  // Arrange
+  const clashing = fakeHerdr();
+  const clean = fakeHerdr();
+  const clashes = {
+    names: ["verify"],
+    commandsDir: "/home/me/.config/opencode/commands",
+    readable: ["/home/me/.config/opencode/commands"],
+  };
+
+  // Act
+  await createHerdrConductor(
+    { slug: "OC-1", repo: "/repo", workDir: "/w", kind: "opencode", clashes },
+    clashing.deps,
+  ).ensure("verifier");
+  await createHerdrConductor(
+    {
+      slug: "OC-1",
+      repo: "/repo",
+      workDir: "/w",
+      kind: "opencode",
+      clashes: { ...clashes, names: [] },
+    },
+    clean.deps,
+  ).ensure("verifier");
+
+  // Assert
+  const configOf = (herdr: ReturnType<typeof fakeHerdr>) => {
+    const [opened] = callsOf(herdr.calls, "workspace", "create");
+    const pair = envOf(opened ?? []).find((value) => value.startsWith("OPENCODE_CONFIG_CONTENT="));
+    return JSON.parse(pair?.split(/=(.*)/)[1] ?? "{}");
+  };
+  assert.deepEqual(configOf(clashing).permission, {
+    external_directory: { "/home/me/.config/opencode/commands/**": "allow" },
+  });
+  assert.equal(configOf(clean).permission, undefined);
+  assert.equal(configOf(clashing).model, opencodeModel(ROLE_MODELS.verifier));
+});
+
+test("findClashes: OpenCode's catalog commands follow XDG_CONFIG_HOME", async () => {
+  // Arrange
+  const read = readerOf({
+    "/xdg/opencode/commands/verify.md": "catalog verify",
+    "/repo/.opencode/commands/verify.md": "project verify",
+  });
+
+  // Act
+  const { names, commandsDir } = await findClashes(
+    "/repo",
+    "opencode",
+    { XDG_CONFIG_HOME: "/xdg" },
+    read,
+  );
+
+  // Assert
+  assert.deepEqual(names, ["verify"]);
+  assert.equal(commandsDir, "/xdg/opencode/commands");
+});
+
+test("step: records a check's tree only when the code did not change while it ran", async () => {
+  // Arrange
+  const verdict = (files: Map<string, string>) => files.set(`${DONE_DIR}/verifier.done`, "PASS");
+  const unchanged = fakeHerdr({ onWait: [verdict], trees: ["t1", "t1"] });
+  const editedMeanwhile = fakeHerdr({ onWait: [verdict], trees: ["t1", "t2"] });
+
+  // Act
+  await conductorFor(unchanged).step("verifier", "/verify local OC-1");
+  await conductorFor(editedMeanwhile).step("verifier", "/verify local OC-1");
+
+  // Assert
+  assert.equal(unchanged.files.get(`${DONE_DIR}/verifier.tree`), "t1");
+  assert.equal(editedMeanwhile.files.get(`${DONE_DIR}/verifier.tree`), undefined);
+});
+
+test("step: a role found busy from the last run leaves no tree for its verdict", async () => {
+  // Arrange
+  const herdr = devStillOn("working", [devDone]);
+  herdr.files.set(`${DONE_DIR}/dev.tree`, TREE);
+
+  // Act
+  await conductorFor(herdr).step("dev", "/implement OC-1");
+
+  // Assert
+  assert.equal(herdr.files.get(`${DONE_DIR}/dev.tree`), undefined);
+});
+
+test("lanes: a mapped agent the lane's worktree lacks is warned about, and its role starts without it", async () => {
+  // Arrange
+  const root = await mkdtemp(join(tmpdir(), "swarm-lane-agents-"));
+  const repo = join(root, "app");
+  const agent = "---\nname: senior-developer\n---\nBuilds.";
+  await mkdir(join(repo, ".claude", "agents"), { recursive: true });
+  await writeFile(join(repo, ".claude", "agents", "senior.md"), agent);
+  const run = async (inWorktree: boolean) => {
+    const worktree = join(`${repo}.swarm`, "issue-200");
+    await mkdir(join(worktree, ".claude", "agents"), { recursive: true });
+    if (inWorktree) await writeFile(join(worktree, ".claude", "agents", "senior.md"), agent);
+    const notes: string[] = [];
+    const herdr = fakeHerdr();
+    const { files } = timedFiles(FINISHED_LANE);
+    const lanes = createLanes({
+      options: {
+        ...OPTIONS,
+        slug: "issue-197",
+        from: "implement",
+        agents: { dev: "senior-developer" },
+      },
+      defaultAgent: "product-owner",
+      repo,
+      workDir: "/w",
+      env: { CLAUDE_CONFIG_DIR: join(root, "no-config") },
+      umbrella: {
+        async step() {
+          return { verdict: "DONE", reason: "" };
+        },
+        log() {},
+        async notify() {},
+      },
+      deps: {
+        ...herdr.deps,
+        files,
+        herdr: async <T>(args: string[]): Promise<T> => {
+          if (args[0] === "notification") notes.push(args.join(" "));
+          return herdr.deps.herdr<T>(args);
+        },
+      },
+      git: async (_cwd, ...args) =>
+        args.join(" ") === "worktree list --porcelain" ? `worktree ${worktree}` : "",
+    });
+    await lanes.run(SUB, null);
+    const [dev] = callsOf(herdr.calls, "agent", "start");
+    return {
+      warnings: notes.filter((note) => note.includes("senior-developer")),
+      agent: valueAfter(dev ?? [], "--agent"),
+      defaultAgentOff: settingsOf(dev).agent === "",
+    };
+  };
+
+  // Act
+  const missing = await run(false);
+  const present = await run(true);
+
+  // Assert
+  assert.equal(missing.warnings.length, 1);
+  assert.equal(missing.agent, undefined);
+  assert.equal(missing.defaultAgentOff, true);
+  assert.deepEqual(present.warnings, []);
+  assert.equal(present.agent, "senior-developer");
 });

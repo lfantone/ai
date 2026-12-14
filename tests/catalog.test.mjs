@@ -647,6 +647,38 @@ test("--prefix namespaces every command and every reference to one", () => {
   );
 });
 
+test("--names and --prefix reach the swarm conductor's scripts, which still load", async () => {
+  // Arrange
+  const bareReference =
+    /(?<![\w./-])\/(investigate|plan|implement|verify|publish|inspect)(?![\w-]|\.md)/;
+  const project = install("claude", "norse", undefined, undefined, {
+    args: ["--prefix", "oct-"],
+  });
+  const scripts = path.join(project, ".claude/skills/swarm/scripts");
+
+  // Act
+  const sources = ["swarm.ts", "subtasks.ts"].map((file) =>
+    fs.readFileSync(path.join(scripts, file), "utf8"),
+  );
+  const swarm = await import(path.join(scripts, "swarm.ts"));
+  const command = swarm.commandFor("verify", {
+    slug: "OC-1",
+    ticket: "OC-1",
+    verify: "local",
+  });
+
+  // Assert
+  assert.deepEqual(
+    sources.filter((source) => bareReference.test(source)),
+    [],
+  );
+  assert.deepEqual(
+    sources.filter((source) => /\b(Machop|Ditto|Mewtwo)\b/.test(source)),
+    [],
+  );
+  assert.equal(command, "/oct-verify local OC-1");
+});
+
 test("Copilot and Codex workflow skills are user-run, never model-invoked", () => {
   // Arrange — Copilot code review activates any repo skill that looks relevant, and OpenCode
   // reads the same .agents/skills, so each tool needs its own opt-out
