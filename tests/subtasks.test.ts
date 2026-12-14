@@ -3,6 +3,8 @@ import test from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
 
 import {
+  branchPushed,
+  worktreeClean,
   ensureWorktree,
   type Git,
   type Lanes,
@@ -11,6 +13,7 @@ import {
   publishedBranch,
   runSubtasks,
   type Subtask,
+  uncommittedLeft,
   worktreePath,
 } from "../skills/swarm/scripts/subtasks.ts";
 import type { Outcome } from "../skills/swarm/scripts/swarm.ts";
@@ -197,11 +200,15 @@ function fakeGit({
   upstream = null,
   status = "",
   unpushed = "0",
+  branch = true,
+  remote = "origin",
 }: {
   worktrees?: string[];
   upstream?: string | null;
   status?: string;
   unpushed?: string;
+  branch?: boolean;
+  remote?: string;
 } = {}) {
   const calls: string[][] = [];
   const git: Git = async function git(cwd, ...args) {
@@ -213,9 +220,18 @@ function fakeGit({
       if (upstream === null) throw new Error("no upstream");
       return upstream;
     }
-    if (command === "status --porcelain") return status;
+    if (command === "status --porcelain --untracked-files=normal") return status;
     if (command === "rev-list --count @{u}..HEAD") return unpushed;
     if (command === "rev-parse --abbrev-ref HEAD") return laneBranch("issue-200");
+    if (command.startsWith("rev-parse --verify")) {
+      if (!branch) throw new Error("no such branch");
+      return "abc";
+    }
+    if (command.startsWith("config branch.")) return remote;
+    if (command.startsWith("rev-list --count swarm/")) {
+      if (upstream === null) throw new Error("no upstream");
+      return unpushed;
+    }
     return "";
   };
   return { git, calls };
@@ -280,4 +296,82 @@ test("publishedBranch: only a pushed, clean branch with an upstream counts as pu
 
   // Assert
   assert.deepEqual(branches, [null, null, null, null, laneBranch("issue-200")]);
+});
+
+test("publishedBranch: a new file nobody committed keeps the branch from counting as published", async () => {
+  // Arrange
+  const path = worktreePath(REPO, "issue-200");
+  const { git } = fakeGit({
+    worktrees: [path],
+    upstream: "origin/swarm/issue-200",
+    status: "?? src/new.ts",
+  });
+
+  // Act
+  const branch = await publishedBranch(git, REPO, "issue-200");
+
+  // Assert
+  assert.equal(branch, null);
+});
+
+test("uncommittedLeft: lists what is left uncommitted when only that holds a pushed branch back", async () => {
+  // Arrange
+  const path = worktreePath(REPO, "issue-200");
+  const pushed = { worktrees: [path], upstream: "origin/swarm/issue-200" };
+  const cases = [
+    fakeGit({ ...pushed, status: "?? src/new.ts\n?? out.log" }),
+    fakeGit({ ...pushed, status: " M package-lock.json\n?? src/new.ts" }),
+    fakeGit({ ...pushed, status: "?? src/new.ts", unpushed: "1" }),
+    fakeGit({ worktrees: [path], status: "?? src/new.ts" }),
+    fakeGit(pushed),
+  ];
+
+  // Act
+  const left = await Promise.all(cases.map(({ git }) => uncommittedLeft(git, REPO, "issue-200")));
+
+  // Assert
+  assert.deepEqual(left, [
+    ["?? src/new.ts", "?? out.log"],
+    ["M package-lock.json", "?? src/new.ts"],
+    [],
+    [],
+    [],
+  ]);
+});
+
+test("branchPushed: the branch must exist and have been pushed; a remote branch deleted after merging still counts", async () => {
+  // Arrange
+  const cases = [
+    fakeGit({ upstream: "origin/swarm/issue-200" }),
+    fakeGit({ upstream: null }),
+    fakeGit({ upstream: "origin/swarm/issue-200", unpushed: "2" }),
+    fakeGit({ branch: false }),
+    fakeGit({ remote: "" }),
+  ];
+
+  // Act
+  const pushed = await Promise.all(cases.map(({ git }) => branchPushed(git, REPO, "issue-200")));
+
+  // Assert
+  assert.deepEqual(pushed, [true, true, false, false, false]);
+});
+
+test("worktreeClean: a worktree git still lists but whose folder is gone counts as clean", async () => {
+  // Arrange
+  const path = worktreePath(REPO, "issue-200");
+  const listed = fakeGit({ worktrees: [path] });
+  const gone: Git = async function git(cwd, ...args) {
+    if (cwd === path) throw new Error(`cannot change to '${path}'`);
+    return listed.git(cwd, ...args);
+  };
+  const dirty = fakeGit({ worktrees: [path], status: " M src/a.ts" });
+
+  // Act
+  const clean = await Promise.all([
+    worktreeClean(gone, REPO, "issue-200"),
+    worktreeClean(dirty.git, REPO, "issue-200"),
+  ]);
+
+  // Assert
+  assert.deepEqual(clean, [true, false]);
 });

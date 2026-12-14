@@ -10,13 +10,24 @@
  */
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import {
+  copyFile,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs as parseCommandLine, promisify } from "node:util";
 
 import {
+  branchPushed,
   ensureWorktree,
   type Git,
   hasWorktree,
@@ -27,6 +38,8 @@ import {
   runSubtasks,
   type SplitResult,
   type Subtask,
+  uncommittedLeft,
+  worktreeClean,
 } from "./subtasks.ts";
 
 const execFileAsync = promisify(execFile);
@@ -55,8 +68,7 @@ interface RoleSpec {
 interface KindSpec {
   newSession: string;
   nameFlag?: string;
-  readDirFlag?: string;
-  launch(choice: ModelChoice, agent?: string): Launch;
+  launch(choice: ModelChoice, persona: Persona): Launch;
 }
 
 /** How a role's agent starts: native CLI arguments, and variables its tab must have. */
@@ -76,16 +88,29 @@ export interface ModelChoice {
 
 export type Models = Record<Role, ModelChoice>;
 
+/**
+ * Who a role starts as beyond its model: the agent the user mapped to it; whether a default agent
+ * from the settings must be turned off (it would make every role that agent); and folders it must
+ * be allowed to read.
+ */
+export interface Persona {
+  agent?: string;
+  clearDefaultAgent: boolean;
+  readable: string[];
+}
+
 /** The repository's own agents the user mapped to roles (`--agent dev=senior-developer`). */
 export type RoleAgents = Partial<Record<Role, string>>;
 
 /**
  * Workflow commands the repository also defines as its own command or skill, which would run
- * instead of the catalog's, and the folder of the catalog's command files.
+ * instead of the catalog's; the folder of the catalog's command files; and the folders a role
+ * must be allowed to read to follow them (that folder and, when it is a link, its target).
  */
 export interface Clashes {
   names: string[];
   commandsDir: string;
+  readable: string[];
 }
 
 /**
@@ -126,8 +151,14 @@ export interface Outcome {
   reason?: string;
 }
 
+/**
+ * What the pipeline needs to drive roles. `step` runs a command in a role's tab and resolves with
+ * its verdict; `record` names the files that keep it (the role's by default). `settle` replaces a
+ * role's last verdict with one the conductor decided, such as nits accepted after the last round.
+ */
 export interface Conductor {
-  step(role: Role, command: string, slug?: string): Promise<Verdict>;
+  step(role: Role, command: string, slug?: string, record?: string): Promise<Verdict>;
+  settle?(role: Role, line: string): Promise<void>;
   log(message: string): void;
 }
 
@@ -144,6 +175,7 @@ export interface Files {
 export interface Deps {
   herdr: Herdr;
   files: Files;
+  tree(repo: string): Promise<string | null>;
   sleep(ms: number): Promise<unknown>;
   log(message: string): void;
 }
@@ -167,6 +199,7 @@ export interface Context {
   models?: Models;
   agents?: RoleAgents;
   clashes?: Clashes | null;
+  defaultAgent?: string | null;
   parent?: string;
 }
 
@@ -184,6 +217,7 @@ interface Session extends Context, Deps {
   models: Models;
   agents: RoleAgents;
   clashes: Clashes | null;
+  defaultAgent: string | null;
   run: RunState;
 }
 
@@ -268,20 +302,52 @@ export const OPENCODE_MODELS: Record<string, string> = {
 
 /**
  * Claude Code takes the model and effort as flags, and the role's agent when the user mapped one.
- * Any other role turns off the repository's default `agent` setting, which would make every role
- * that agent.
+ * Any other role turns off a default `agent` setting, when one is set, which would make every role
+ * that agent. Folders in `readable` get a read rule, not `--add-dir`, which asks the user to trust
+ * each folder in every new session.
  */
-function claudeLaunch({ model, effort }: ModelChoice, agent?: string): Launch {
-  const persona = agent ? ["--agent", agent] : ["--settings", NO_PROJECT_AGENT];
-  return { args: ["--model", model, "--effort", effort, ...persona], env: {} };
+function claudeLaunch(
+  { model, effort }: ModelChoice,
+  { agent, clearDefaultAgent, readable }: Persona,
+): Launch {
+  const settings = {
+    ...(!agent && clearDefaultAgent ? { agent: "" } : {}),
+    ...(readable.length ? { permissions: { allow: readable.map(readRule) } } : {}),
+  };
+  return {
+    args: [
+      "--model",
+      model,
+      "--effort",
+      effort,
+      ...(agent ? ["--agent", agent] : []),
+      ...(Object.keys(settings).length ? ["--settings", JSON.stringify(settings)] : []),
+    ],
+    env: {},
+  };
+}
+
+/** Claude Code's permission rule to read everything under an absolute folder (`//` roots it). */
+export function readRule(folder: string): string {
+  return `Read(/${folder}/**)`;
 }
 
 /**
  * OpenCode's TUI has no model flag. A standalone server reads `OPENCODE_CONFIG_CONTENT` from its
- * tab and layers it over the global config; the shared background service would ignore it.
+ * tab and layers it over the global config; the shared background service would ignore it. Folders
+ * in `readable` are allowed there too (`external_directory`), so a role following the catalog's
+ * command file is never stopped by an approval.
  */
-function opencodeLaunch(choice: ModelChoice): Launch {
-  const config = JSON.stringify({ model: opencodeModel(choice) });
+function opencodeLaunch(choice: ModelChoice, { readable }: Persona): Launch {
+  const allowed = Object.fromEntries(
+    readable.map(function allow(folder): [string, string] {
+      return [`${folder}/**`, "allow"];
+    }),
+  );
+  const config = JSON.stringify({
+    model: opencodeModel(choice),
+    ...(readable.length ? { permission: { external_directory: allowed } } : {}),
+  });
   return { args: ["--standalone"], env: { OPENCODE_CONFIG_CONTENT: config } };
 }
 
@@ -291,7 +357,7 @@ export function opencodeModel({ model, effort }: ModelChoice): string {
 }
 
 export const KINDS: Record<Kind, KindSpec> = {
-  claude: { newSession: "/clear", nameFlag: "-n", readDirFlag: "--add-dir", launch: claudeLaunch },
+  claude: { newSession: "/clear", nameFlag: "-n", launch: claudeLaunch },
   opencode: { newSession: "/new", launch: opencodeLaunch },
 };
 
@@ -320,8 +386,7 @@ const START_RETRY_MS = 500;
 const START_TIMEOUT_MS = "120000";
 const NEW_SESSION_SETTLE_MS = 1500;
 const PUBLISH_POLL_MS = 30_000;
-const NO_PROJECT_AGENT = JSON.stringify({ agent: "" });
-const AGENT_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const AGENT_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*(?::[A-Za-z0-9][A-Za-z0-9._-]*)?$/;
 const SETTLED_ERRORS = ["agent_prompt_stalled", "timeout"];
 const UNBLOCKED = ["--until", "idle", "--until", "working", "--until", "done"];
 const BUSY_STATUSES = ["working", "blocked"];
@@ -329,9 +394,10 @@ const STARTED = ["--until", "working", "--until", "blocked"];
 
 /**
  * Variables a role's tab must share with the conductor. New herdr tabs don't inherit the creator's
- * environment, and `CLAUDE_CONFIG_DIR` picks the Claude Code account.
+ * environment: `CLAUDE_CONFIG_DIR` picks the Claude Code account, and `XDG_CONFIG_HOME` where
+ * OpenCode reads its config and commands.
  */
-export const INHERITED_ENV = ["CLAUDE_CONFIG_DIR"] as const;
+export const INHERITED_ENV = ["CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME"] as const;
 
 /** An error reported by the herdr CLI, with herdr's error code. */
 export class HerdrError extends Error {
@@ -517,56 +583,108 @@ const ROLE_SUBAGENTS: Record<Role, string[]> = {
   reviewer: ["Mewtwo"],
 };
 
-/** The tools every workflow command uses. */
-const BASE_TOOLS = ["Read", "Write", "Edit", "Bash"];
+/** The tools every workflow command uses: files, the shell, and skills (ticket, forge, Bruno). */
+const BASE_TOOLS = ["Read", "Write", "Edit", "Bash", "Skill"];
 
-/** The value of a field in a Markdown file's frontmatter: inline, or a list under it. */
+/**
+ * The value of a field in a Markdown file's frontmatter, as a comma list: inline (plain, quoted,
+ * or `[a, b]`), continued on indented lines, a `>` or `|` block, or a `- item` list, skipping
+ * comments and blank lines. Null when the field is missing or empty (YAML null); "" for `[]`.
+ */
 function frontmatterField(text: string, field: string): string | null {
-  const frontmatter = /^---\n([\s\S]*?)\n---/.exec(text)?.[1] ?? "";
-  const match = new RegExp(`^${field}:(.*)((?:\\n\\s+-.*)*)`, "m").exec(frontmatter);
-  if (!match) return null;
-  const listed = (match[2] ?? "").split("\n").map(function item(line) {
-    return line.replace(/^\s*-\s*/, "").trim();
+  const normalized = text.replaceAll(/\r\n?/g, "\n");
+  const lines = (/^---\n([\s\S]*?)\n---/.exec(normalized)?.[1] ?? "").split("\n");
+  const start = lines.findIndex(function isField(line) {
+    return line.startsWith(`${field}:`);
   });
-  return [match[1]?.trim() ?? "", ...listed].filter(Boolean).join(", ");
+  if (start === -1) return null;
+  const raw = unquote(withoutComment(lines[start]?.slice(field.length + 1) ?? ""));
+  if (raw === "[]") return "";
+  const rest = lines.slice(start + 1);
+  const end = rest.findIndex(function endsValue(line) {
+    return !/^(\s.*|-.*|#.*)?$/.test(line);
+  });
+  const body = (end === -1 ? rest : rest.slice(0, end))
+    .map(withoutComment)
+    .filter(function kept(line) {
+      return line.trim() !== "";
+    });
+  const items = body.filter(isListItem).map(function item(line) {
+    return unquote(line.replace(/^\s*-\s*/, ""));
+  });
+  const continued = body.filter(function isText(line) {
+    return !isListItem(line);
+  });
+  const block = /^[>|][+-]?$/.test(raw);
+  const head = block || ["~", "null"].includes(raw) ? "" : raw.replace(/^\[(.*)\]$/, "$1");
+  const scalar = unquote([head, ...continued.map(unquote)].join(" ").trim());
+  const values = [scalar, ...items].filter(Boolean);
+  return values.length ? values.join(", ") : null;
+}
+
+/** Tells whether a frontmatter line is a `- item` of a list. */
+function isListItem(line: string): boolean {
+  return /^\s*-/.test(line);
+}
+
+/** A YAML line without its trailing comment (` # ...`). */
+function withoutComment(value: string): string {
+  return value.replace(/(^|\s)#.*$/, "");
+}
+
+/** A YAML scalar without the quotes around it, trimmed; quotes around a list of quoted items stay. */
+function unquote(value: string): string {
+  return value.trim().replace(/^(["'])([^"']*)\1$/, "$2");
 }
 
 /** A tools field split into its tools, keeping `Agent(a, b)` whole. */
 function splitTools(field: string): string[] {
-  return (field.match(/[^,(]+(?:\([^)]*\))?/g) ?? []).map(function trimmed(tool) {
-    return tool.trim();
-  });
+  return (field.match(/[^,(]+(?:\([^)]*\)[^,]*)?/g) ?? []).map(unquote).filter(Boolean);
 }
 
-/** The subagents a tools list lets an agent start: null for any, an empty list for none. */
-function allowedSubagents(tools: string[]): string[] | null {
-  const spawner = tools.find(function startsAgents(tool) {
-    return /^(Agent|Task)(\(|$)/.test(tool);
-  });
-  if (!spawner) return [];
-  if (!spawner.includes("(")) return null;
-  return splitTools(spawner.slice(spawner.indexOf("(") + 1, -1));
+/** Tells whether a tool entry is the one that starts subagents (`Agent`, `Task`, or a scoped one). */
+function isSpawner(tool: string): boolean {
+  return /^(Agent|Task)(\(|$)/.test(tool);
 }
 
 /**
- * What keeps a repository agent from running a role's workflow command: a missing definition, or a
- * `tools:` line without a tool or a subagent the command needs. An agent without `tools:` has all.
+ * The subagents a tools list names across all its `Agent`/`Task` entries: null when one of them is
+ * bare (any subagent), an empty list when there is none.
+ */
+function allowedSubagents(tools: string[]): string[] | null {
+  const spawners = tools.filter(isSpawner);
+  if (
+    spawners.some(function isBare(spawner) {
+      return !spawner.includes("(");
+    })
+  )
+    return null;
+  return spawners.flatMap(function named(spawner) {
+    return splitTools(spawner.slice(spawner.indexOf("(") + 1, spawner.lastIndexOf(")")));
+  });
+}
+
+/**
+ * What keeps a repository agent from running a role's workflow command: a `tools:` line without a
+ * tool or a subagent the command needs, or a `disallowedTools:` line that removes one. An agent
+ * without `tools:` has all but its disallowed ones; one without a definition here (a plugin's)
+ * cannot be checked.
  */
 export function agentProblems(role: Role, agent: string, definition: string | null): string[] {
-  if (definition === null) return [`${role}: no agent named ${agent}`];
+  if (definition === null) return [];
   const field = frontmatterField(definition, "tools");
-  if (field === null) return [];
-  const tools = splitTools(field);
-  const subagents = allowedSubagents(tools);
+  const tools = field === null ? null : splitTools(field);
+  const denied = splitTools(frontmatterField(definition, "disallowedTools") ?? "");
+  const allowed = tools === null ? null : allowedSubagents(tools);
+  const forbidden = denied.some(isSpawner) ? allowedSubagents(denied) : [];
   const missing = [
     ...BASE_TOOLS.filter(function lacks(tool) {
-      return !tools.includes(tool);
+      return (tools !== null && !tools.includes(tool)) || denied.includes(tool);
     }),
-    ...(subagents === null
-      ? []
-      : ROLE_SUBAGENTS[role].filter(function lacks(name) {
-          return !subagents.includes(name);
-        })),
+    ...ROLE_SUBAGENTS[role].filter(function lacks(name) {
+      const notAllowed = allowed !== null && !allowed.includes(name);
+      return notAllowed || forbidden === null || forbidden.includes(name);
+    }),
   ];
   return missing.length
     ? [`${role}: ${agent} cannot use ${missing.join(", ")}, which its command needs`]
@@ -580,11 +698,18 @@ function describeVerdict([word, meaning]: [string, string]): string {
 
 /**
  * The one-line message a role reads before each command: who it is, the slug, and how to report
- * that the command is done (a verdict line in `doneFile`). A role that can split also learns the
- * sub-issues file; a lane's role learns it works in a fresh worktree.
+ * that the command is done (a verdict line in `doneFile`), with `verdicts` (the role's own, or a
+ * publish's). A role that can split also learns the sub-issues file; a lane's role learns it works
+ * in a fresh worktree.
  */
-export function roleBrief(role: Role, slug: string, doneFile: string, lane = false): string {
-  const { title, verdicts } = ROLES[role];
+export function roleBrief(
+  role: Role,
+  slug: string,
+  doneFile: string,
+  lane = false,
+  verdicts: Record<string, string> = ROLES[role].verdicts,
+): string {
+  const { title } = ROLES[role];
   const subtasksFile = join(dirname(doneFile), SUBTASKS_FILE);
   return [
     `You are the ${title} in a swarm pipeline for ${slug}; a script drives it and my next message is the workflow command to run.`,
@@ -633,33 +758,86 @@ function statusOf({ verdict }: Verdict): Status {
   return verdict === "BLOCKED" ? "blocked" : "stopped";
 }
 
+/** A phase that ended: the outcome that stops the pipeline (null when it passed) and its fixes. */
+interface PhaseResult {
+  outcome: Outcome | null;
+  fixes: number;
+}
+
 /**
  * Runs one phase. A phase with a retry verdict loops: on a retry the developer fixes it and the
  * phase runs again, up to `rounds` times. Nits loop the same way, but nits left after the last
- * round pass.
- * @returns null when the phase passes, or the outcome that ends the pipeline.
+ * round pass, as do any nits when `acceptNits` (a fix could no longer be checked again); the
+ * role's verdict is then settled to the pass so a rerun does not reopen them.
  */
 async function runPhase(
   phase: Phase,
   options: Options,
   conductor: Conductor,
   round = 1,
-): Promise<Outcome | null> {
+  acceptNits = false,
+): Promise<PhaseResult> {
   const { role, pass, retry, polish, split } = STAGES[phase];
+  const fixes = round - 1;
   if (retry) conductor.log(`${phase}: round ${round} of ${options.rounds}`);
   const result = await conductor.step(role, commandFor(phase, options));
-  if (result.verdict === pass) return null;
-  if (split && result.verdict === split) return endAt("split", phase, result);
+  if (result.verdict === pass) return { outcome: null, fixes };
+  if (split && result.verdict === split) return { outcome: endAt("split", phase, result), fixes };
   const nits = polish !== undefined && result.verdict === polish;
-  if (result.verdict !== retry && !nits) return endAt(statusOf(result), phase, result);
-  if (round === options.rounds && nits) {
+  if (result.verdict !== retry && !nits)
+    return { outcome: endAt(statusOf(result), phase, result), fixes };
+  if (nits && (round === options.rounds || acceptNits)) {
     conductor.log(`${phase}: nits left after the last round; they do not block the change`);
-    return null;
+    await conductor.settle?.(role, `${pass} nits accepted after the last round: ${result.reason}`);
+    return { outcome: null, fixes };
   }
-  if (round === options.rounds) return endAt("exhausted", phase, result);
+  if (round === options.rounds) return { outcome: endAt("exhausted", phase, result), fixes };
   const fix = await conductor.step(STAGES.implement.role, commandFor("implement", options));
-  if (fix.verdict !== STAGES.implement.pass) return endAt("stopped", "implement", fix);
-  return runPhase(phase, options, conductor, round + 1);
+  if (fix.verdict !== STAGES.implement.pass)
+    return { outcome: endAt("stopped", "implement", fix), fixes };
+  return runPhase(phase, options, conductor, round + 1, acceptNits);
+}
+
+/** The phases that check a change; each one's fixes can invalidate the other's pass. */
+const CHECKS = ["verify", "inspect"] as const satisfies readonly Phase[];
+
+export type Check = (typeof CHECKS)[number];
+
+/** The check that a fix made in `check` would send the change back through. */
+function otherCheck(check: Check): Check {
+  return check === "verify" ? "inspect" : "verify";
+}
+
+/**
+ * Runs the checks until both passed with no change after either: a fix made in one after the other
+ * passed undoes that pass and sends the change back through it, so review fixes are verified and
+ * verify fixes reviewed. Each such undo is a cycle; after `rounds` of them the run ends exhausted,
+ * and in the last one nits are accepted rather than fixed, since the fix could not be checked.
+ */
+async function runChecks(
+  check: Check,
+  passed: readonly Check[],
+  options: Options,
+  conductor: Conductor,
+  cycle = 1,
+): Promise<Outcome | null> {
+  const other = otherCheck(check);
+  const otherPassed = passed.includes(other);
+  const lastCycle = otherPassed && cycle >= options.rounds;
+  const { outcome, fixes } = await runPhase(check, options, conductor, 1, lastCycle);
+  if (outcome) return outcome;
+  if (otherPassed && !fixes) return null;
+  const undone = otherPassed && fixes > 0;
+  const nextCycle = undone ? cycle + 1 : cycle;
+  if (nextCycle > options.rounds)
+    return {
+      status: "exhausted",
+      phase: other,
+      verdict: "CHANGED",
+      reason: `${check} kept changing the code after ${other} passed`,
+    };
+  if (undone) conductor.log(`${check} changed the code: ${other} runs again`);
+  return runChecks(other, [check], options, conductor, nextCycle);
 }
 
 /** Runs `phases` in order and stops at the first one that ends the pipeline. */
@@ -667,18 +845,29 @@ async function runPhases(
   [phase, ...rest]: readonly Phase[],
   options: Options,
   conductor: Conductor,
+  passed: readonly Check[],
 ): Promise<Outcome> {
   if (!phase) return { status: "ready", phase: "publish" };
-  const outcome = await runPhase(phase, options, conductor);
-  return outcome ?? runPhases(rest, options, conductor);
+  if (phase === "verify" || phase === "inspect") {
+    const outcome = await runChecks(phase, passed, options, conductor);
+    return outcome ?? { status: "ready", phase: "publish" };
+  }
+  const { outcome } = await runPhase(phase, options, conductor);
+  return outcome ?? runPhases(rest, options, conductor, []);
 }
 
 /**
  * Runs the pipeline from `options.from` to the end, or until a phase stops it. `conductor.step`
- * runs one workflow command in a role's tab and resolves with that role's verdict.
+ * runs one workflow command in a role's tab and resolves with that role's verdict. `passed` lists
+ * the checks the change passed since its last fix; they count only when the run starts at a check,
+ * since an earlier phase makes a new fix. With none, every check runs.
  */
-export function runPipeline(options: Options, conductor: Conductor): Promise<Outcome> {
-  return runPhases(PHASES.slice(PHASES.indexOf(options.from)), options, conductor);
+export function runPipeline(
+  options: Options,
+  conductor: Conductor,
+  passed: readonly Check[] = [],
+): Promise<Outcome> {
+  return runPhases(PHASES.slice(PHASES.indexOf(options.from)), options, conductor, passed);
 }
 
 /** A phase's last verdict in a slug's swarm dir, when its role wrote it, and the command it got. */
@@ -686,6 +875,7 @@ export interface PhaseRecord {
   verdict: string;
   at: number;
   command?: string;
+  tree?: string;
 }
 
 /** The last record of each phase a lane's resume depends on: its plan, then its three loops. */
@@ -699,56 +889,86 @@ function hasReviewFindings(verdict: string): boolean {
   return verdict === STAGES.inspect.retry || verdict === STAGES.inspect.polish;
 }
 
-/** Where a lane goes after review: done on a clean review, back to the developer on findings. */
-function afterReview({ verdict }: PhaseRecord): Phase | "publish" {
-  if (verdict === STAGES.inspect.pass) return "publish";
-  if (hasReviewFindings(verdict)) return "implement";
-  return "inspect";
-}
-
-/** Where a lane goes when its last verify came after its last fix. */
-function afterVerify(verify: PhaseRecord, inspect: PhaseRecord | undefined): Phase | "publish" {
-  if (verify.verdict === STAGES.verify.retry) return "implement";
-  if (verify.verdict !== STAGES.verify.pass) return "verify";
-  if (!inspect || inspect.at < verify.at) return "inspect";
-  return afterReview(inspect);
+/** Tells whether a record was written after the last fix. */
+function isAfter(record: PhaseRecord | undefined, fix: PhaseRecord): record is PhaseRecord {
+  return record !== undefined && record.at > fix.at;
 }
 
 /**
- * Where a lane whose last fix came after its last verify goes. The pipeline verifies once, then
- * loops review and fixes without verifying again, so a pass followed by review findings and their
- * fix still counts; any other fix needs a new verify.
+ * Tells whether a check's record still describes the code: when the current `tree` is known, the
+ * check must have been given on that very tree, so edits made by hand since then count as a change.
  */
-function afterFix(
-  fix: PhaseRecord,
-  verify: PhaseRecord,
-  inspect: PhaseRecord | undefined,
-): Phase | "publish" {
-  if (verify.verdict !== STAGES.verify.pass || !inspect || inspect.at < verify.at) return "verify";
-  if (inspect.at > fix.at) return afterReview(inspect);
-  return hasReviewFindings(inspect.verdict) ? "inspect" : "verify";
+function onTree(record: PhaseRecord, tree: string | undefined): boolean {
+  return tree === undefined || record.tree === tree;
 }
 
 /**
- * Where a rerun picks a lane up, following the pipeline's order: implement, then verify until it
- * passes, then review and fixes until review is clean. A plan approved after the last fix means new
- * work, so implement; findings newer than the last fix go back to implement; a pass against another
- * verify command than `verifyCommand` is verified again. `publish` when nothing is left.
+ * Tells whether verify passed after the lane's last fix, against `verifyCommand` (a pass against
+ * another target does not count), on the current `tree` when known.
+ */
+export function verifiedSinceFix(
+  { implement, verify }: LaneRecords,
+  verifyCommand: string,
+  tree?: string,
+): boolean {
+  if (!implement || !isAfter(verify, implement)) return false;
+  const sameTarget = verify.command === undefined || verify.command === verifyCommand;
+  return verify.verdict === STAGES.verify.pass && sameTarget && onTree(verify, tree);
+}
+
+/** Tells whether review came back clean after the lane's last fix, on the current `tree` when known. */
+function reviewedSinceFix({ implement, inspect }: LaneRecords, tree?: string): boolean {
+  return (
+    implement !== undefined &&
+    isAfter(inspect, implement) &&
+    inspect.verdict === STAGES.inspect.pass &&
+    onTree(inspect, tree)
+  );
+}
+
+/**
+ * The checks a change passed since its last fix, from its verdict files, on the current `tree`
+ * when known (pass "" when git can't tell, so nothing counts).
+ */
+export function checksPassedSinceFix(
+  records: LaneRecords,
+  verifyCommand: string,
+  tree?: string,
+): Check[] {
+  return [
+    ...(verifiedSinceFix(records, verifyCommand, tree) ? (["verify"] as const) : []),
+    ...(reviewedSinceFix(records, tree) ? (["inspect"] as const) : []),
+  ];
+}
+
+/**
+ * Where a rerun picks a lane up, following the pipeline: implement, then verify and review until
+ * both passed after the last fix. A plan approved after the last fix means new work, and findings
+ * newer than it wait for the developer, so both go to implement; a fix for review findings is
+ * reviewed first, as the review loop would; any other check owed runs. `publish` when none is.
+ * With the current `tree`, a check given on another tree (edited by hand since) is owed again.
  */
 export function resumePhase(
-  { plan, implement, verify, inspect }: LaneRecords,
+  records: LaneRecords,
   verifyCommand: string,
+  tree?: string,
 ): Phase | "publish" {
+  const { plan, implement, verify, inspect } = records;
   if (!implement || implement.verdict !== STAGES.implement.pass) return "implement";
   if (plan && plan.at > implement.at) return "implement";
-  if (!verify) return "verify";
-  const next =
-    verify.at > implement.at ? afterVerify(verify, inspect) : afterFix(implement, verify, inspect);
-  const verifiedElsewhere = verify.command !== undefined && verify.command !== verifyCommand;
-  return verifiedElsewhere && (next === "inspect" || next === "publish") ? "verify" : next;
+  if (isAfter(verify, implement) && verify.verdict === STAGES.verify.retry) return "implement";
+  if (isAfter(inspect, implement) && hasReviewFindings(inspect.verdict)) return "implement";
+  const verified = verifiedSinceFix(records, verifyCommand, tree);
+  const reviewed = reviewedSinceFix(records, tree);
+  if (verified && reviewed) return "publish";
+  if (verified) return "inspect";
+  if (reviewed) return "verify";
+  const fixedReview =
+    inspect !== undefined && hasReviewFindings(inspect.verdict) && inspect.at > (verify?.at ?? 0);
+  return fixedReview ? "inspect" : "verify";
 }
 
-/** The last verdict of each phase's role in a slug's swarm dir, with its time and command. */
+/** The last verdict of each phase's role in a slug's swarm dir, with its time, command, and tree. */
 export async function phaseRecords(
   files: Files,
   workDir: string,
@@ -758,18 +978,35 @@ export async function phaseRecords(
   const entries = await Promise.all(
     phases.map(async function recordOf(phase): Promise<[Phase, PhaseRecord][]> {
       const base = join(workDir, slug, "swarm", STAGES[phase].role);
-      const [text, at, command] = await Promise.all([
+      const [text, at, command, tree] = await Promise.all([
         files.read(`${base}.done`),
         files.modified(`${base}.done`),
         files.read(`${base}.sent`),
+        files.read(`${base}.tree`),
       ]);
       const verdict = parseVerdict(text)?.verdict;
       if (!verdict || at === null) return [];
-      return [[phase, command === null ? { verdict, at } : { verdict, at, command }]];
+      return [
+        [
+          phase,
+          {
+            verdict,
+            at,
+            ...(command === null ? {} : { command }),
+            ...(tree === null ? {} : { tree: tree.trim() }),
+          },
+        ],
+      ];
     }),
   );
   return Object.fromEntries(entries.flat());
 }
+
+/** What a publish's verdicts mean, for the dev's brief: DONE only once the change is out. */
+export const PUBLISH_VERDICTS: Record<string, string> = {
+  DONE: "the commit is pushed and the PR is open",
+  STOPPED: "anything else: the gates failed, the push or the PR failed, or the user stopped it",
+};
 
 /** The verdict of a change the conductor published. */
 export const PUBLISHED = "PUBLISHED";
@@ -779,7 +1016,12 @@ export const PUBLISHED = "PUBLISHED";
  * pushes, and opens the PR. Only for a run started with `--publish`, which is the user's yes.
  */
 export async function publishChange(conductor: Conductor, slug: string): Promise<Outcome> {
-  const result = await conductor.step(STAGES.implement.role, `/publish ${slug}`);
+  const result = await conductor.step(
+    STAGES.implement.role,
+    `/publish ${slug}`,
+    undefined,
+    "publish",
+  );
   if (result.verdict === STAGES.implement.pass)
     return { status: "ready", phase: "publish", verdict: PUBLISHED, reason: result.reason };
   return { status: "stopped", phase: "publish", verdict: result.verdict, reason: result.reason };
@@ -898,6 +1140,37 @@ function printLine(message: string): void {
   console.log(`[swarm] ${message}`);
 }
 
+/**
+ * The git tree id of a checkout's working tree, tracked and untracked files as they are now, or
+ * null when git can't tell. Built in a copy of the index, so nothing is staged.
+ */
+export async function workingTree(repo: string): Promise<string | null> {
+  const dir = await mkdtemp(join(tmpdir(), "swarm-tree-"));
+  const index = join(dir, "index");
+  const env = { ...process.env, GIT_INDEX_FILE: index };
+  try {
+    const real = await git(
+      "-C",
+      repo,
+      "rev-parse",
+      "--path-format=absolute",
+      "--git-path",
+      "index",
+    );
+    await copyFile(real, index).catch(function noIndexYet() {});
+    await execFileAsync("git", ["-C", repo, "add", "-A"], { env });
+    const { stdout } = await execFileAsync("git", ["-C", repo, "write-tree"], {
+      env,
+      encoding: "utf8",
+    });
+    return stdout.trim();
+  } catch {
+    return null;
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
 const NODE_DEPS: Deps = {
   herdr: herdrCli,
   files: {
@@ -907,18 +1180,19 @@ const NODE_DEPS: Deps = {
     remove: removeFile,
     mkdir: makeDir,
   },
+  tree: workingTree,
   sleep,
   log: printLine,
 };
 
 /** The file a role writes its verdict line to, in the swarm dir of the slug it works on. */
-function doneFile({ workDir }: Session, slug: string, role: Role): string {
-  return join(workDir, slug, "swarm", `${role}.done`);
+function doneFile({ workDir }: Session, slug: string, record: string): string {
+  return join(workDir, slug, "swarm", `${record}.done`);
 }
 
 /** The file that records the last command sent to a role, so a rerun can tell it is still on it. */
-function sentFile({ workDir }: Session, slug: string, role: Role): string {
-  return join(workDir, slug, "swarm", `${role}.sent`);
+function sentFile({ workDir }: Session, slug: string, record: string): string {
+  return join(workDir, slug, "swarm", `${record}.sent`);
 }
 
 /** The workspace a session's tabs live in: its own run's, or its parent's for a lane. */
@@ -933,22 +1207,22 @@ function tabLabel({ slug, parent }: Session, role: Role): string {
 
 /** How a role's agent starts in this session: its kind's arguments and tab variables for its model. */
 function launchFor(session: Session, role: Role): Launch {
-  return KINDS[session.kind].launch(session.models[role], session.agents[role]);
+  const readable = session.clashes?.names.length ? session.clashes.readable : [];
+  return KINDS[session.kind].launch(session.models[role], {
+    agent: session.agents[role],
+    clearDefaultAgent: session.defaultAgent !== null,
+    readable,
+  });
 }
 
 /**
- * The native arguments that start a role's agent: its session name, model, effort, and agent, plus
- * read access to the catalog's command files when the role must follow one of them.
+ * The native arguments that start a role's agent: its session name, then its launch (model,
+ * effort, agent, and read access to the catalog's command files when it must follow one).
  */
 function agentArgs(session: Session, role: Role): string[] {
-  const { nameFlag, readDirFlag } = KINDS[session.kind];
+  const { nameFlag } = KINDS[session.kind];
   const name = agentName(session.slug, role);
-  const reads = readDirFlag && session.clashes?.names.length;
-  return [
-    ...(nameFlag ? [nameFlag, name] : []),
-    ...launchFor(session, role).args,
-    ...(reads ? [readDirFlag, session.clashes?.commandsDir ?? ""] : []),
-  ];
+  return [...(nameFlag ? [nameFlag, name] : []), ...launchFor(session, role).args];
 }
 
 /** The variables a role's tab gets: the inherited ones, then those its launch needs. */
@@ -1183,38 +1457,69 @@ async function awaitVerdict(session: Session, role: Role, file: string): Promise
 /**
  * Runs one workflow command in a role's tab: starts the role if needed, a new session if the role
  * is fresh, its brief, the command, then its verdict. `slug` is the work the command is about,
- * which differs from the session's when the lead plans a sub-issue. The command is recorded in
- * `<role>.sent` once the agent took it up; a role still on it from the last run is only waited for.
+ * which differs from the session's when the lead plans a sub-issue. `record` names its files (the
+ * role's, or `publish` for a publish, so it never reads as the role's own phase). The command is
+ * recorded in `<record>.sent` once the agent took it up; a role still on it from the last run is
+ * only waited for.
  */
 async function step(
   session: Session,
   role: Role,
   command: string,
   slug = session.slug,
+  record: string = role,
 ): Promise<Verdict> {
   await ensureAgent(session, role);
   const name = agentName(session.slug, role);
-  const file = doneFile(session, slug, role);
-  const sent = sentFile(session, slug, role);
+  const file = doneFile(session, slug, record);
+  const sent = sentFile(session, slug, record);
   await session.files.mkdir(dirname(file));
   const stillOn = await isStillOn(session, role, command, { sent, done: file });
   session.run.commanded = true;
   if (stillOn) {
     session.log(`${name} is still on ${command} from the last run: waiting for it`);
+    await session.files.remove(treeFile(file));
     return awaitVerdict(session, role, file);
   }
-  await Promise.all([session.files.remove(file), session.files.remove(sent)]);
+  await Promise.all([
+    session.files.remove(file),
+    session.files.remove(sent),
+    session.files.remove(treeFile(file)),
+  ]);
   if (ROLES[role].fresh) {
     await session.herdr(["agent", "prompt", name, KINDS[session.kind].newSession]);
     await session.sleep(NEW_SESSION_SETTLE_MS);
   }
-  await submit(session, role, roleBrief(role, slug, file, Boolean(session.parent)));
+  const verdicts = record === "publish" ? PUBLISH_VERDICTS : ROLES[role].verdicts;
+  await submit(session, role, roleBrief(role, slug, file, Boolean(session.parent), verdicts));
   const message = commandMessage(command, session.clashes);
   const via = message === command ? "" : " (from the catalog's file: the repository has its own)";
   session.log(`${name} ← ${command}${via}`);
+  const before = await session.tree(session.repo);
   await submit(session, role, message, STARTED);
   await session.files.write(sent, command);
-  return awaitVerdict(session, role, file);
+  return withTree(session, file, await awaitVerdict(session, role, file), before);
+}
+
+/** The file next to a verdict that holds the git tree the verdict was given on. */
+function treeFile(doneFile: string): string {
+  return doneFile.replace(/\.done$/, ".tree");
+}
+
+/**
+ * Records the tree a verdict was given on, so a later run can tell whether the code changed: only
+ * when the code is the same as when the command was sent (`before`). An edit made while the role
+ * worked leaves no record, so the check runs again.
+ */
+async function withTree(
+  session: Session,
+  file: string,
+  verdict: Verdict,
+  before: string | null,
+): Promise<Verdict> {
+  const after = before === null ? null : await session.tree(session.repo);
+  if (after !== null && after === before) await session.files.write(treeFile(file), after);
+  return verdict;
 }
 
 /**
@@ -1230,6 +1535,7 @@ export function createHerdrConductor(context: Context, deps: Partial<Deps> = {})
     models: context.models ?? ROLE_MODELS,
     agents: context.agents ?? {},
     clashes: context.clashes ?? null,
+    defaultAgent: context.defaultAgent ?? null,
     run: { started: new Set(), commanded: false },
   };
   return {
@@ -1239,8 +1545,11 @@ export function createHerdrConductor(context: Context, deps: Partial<Deps> = {})
     async ensure(role: Role) {
       await ensureAgent(session, role);
     },
-    step(role: Role, command: string, slug?: string) {
-      return step(session, role, command, slug);
+    step(role: Role, command: string, slug?: string, record?: string) {
+      return step(session, role, command, slug, record);
+    },
+    async settle(role: Role, line: string) {
+      await session.files.write(doneFile(session, session.slug, role), `${line}\n`);
     },
     notify(title: string, body: string) {
       return notify(session, title, body);
@@ -1356,6 +1665,7 @@ export interface SplitContext {
   env: Record<string, string>;
   umbrella: Conductor & Pick<HerdrConductor, "notify">;
   clashes?: Clashes | null;
+  defaultAgent?: string | null;
   deps?: Partial<Deps>;
   git?: Git;
 }
@@ -1364,6 +1674,7 @@ export interface SplitContext {
 interface PreparedLane {
   conductor: HerdrConductor;
   from: Phase | "publish";
+  passed: Check[];
 }
 
 /** The command that resumes a lane: its parent run's, which finds each lane's place again. */
@@ -1374,13 +1685,15 @@ function laneResume(options: Options): string {
 /**
  * Lanes backed by git worktrees and herdr tabs. One lane at a time prepares (its worktree, where it
  * resumes, its first tabs), so lanes starting together cannot both create the run's workspace, and
- * each reads its verdict files just before it runs.
+ * each reads its verdict files just before it runs. A lane the conductor published, in this run or
+ * an earlier one, counts as published on its branch, whatever its worktree or remote still holds.
  */
 export function createLanes(context: SplitContext): Lanes {
   const { options, repo, workDir, env, umbrella } = context;
   const deps: Deps = { ...NODE_DEPS, ...context.deps };
   const git = context.git ?? gitIn;
   const exclusive = createQueue();
+  const publishedHere = new Set<string>();
   const label = workspaceLabel(workDir, options.slug);
   const replanned = PHASES.indexOf(options.from) <= PHASES.indexOf("plan");
 
@@ -1388,9 +1701,49 @@ export function createLanes(context: SplitContext): Lanes {
     return { ...options, slug, ticket: slug };
   }
 
+  /**
+   * The mapped agents the main checkout defines that a lane's worktree lacks: a worktree holds only
+   * what is committed, so an uncommitted or ignored agent file is missing there (the user's own
+   * agents folder still counts).
+   */
+  async function agentsMissingIn(path: string): Promise<[Role, string][]> {
+    if (options.kind !== "claude") return [];
+    const userAgents = join(claudeConfigDir(env), "agents");
+    const missing = await Promise.all(
+      (Object.entries(options.agents) as [Role, string][]).map(async function missingOne([
+        role,
+        agent,
+      ]) {
+        const inCheckout = await findAgentDefinition([join(repo, ".claude", "agents")], agent);
+        if (inCheckout === null) return [];
+        const there = await findAgentDefinition(
+          [join(path, ".claude", "agents"), userAgents],
+          agent,
+        );
+        return there === null ? [[role, agent] as [Role, string]] : [];
+      }),
+    );
+    return missing.flat();
+  }
+
+  /** The mapped agents without the roles whose agent a lane's worktree lacks. */
+  function agentsAvailable(missing: [Role, string][]): RoleAgents {
+    const lacking = new Set(
+      missing.map(function roleOf([role]) {
+        return role;
+      }),
+    );
+    return Object.fromEntries(
+      Object.entries(options.agents).filter(function available([role]) {
+        return !lacking.has(role as Role);
+      }),
+    );
+  }
+
   async function prepare(subtask: Subtask, base: string | null): Promise<PreparedLane> {
     const fresh = replanned || !(await hasWorktree(git, repo, subtask.slug));
     const path = await ensureWorktree(git, repo, subtask.slug, base);
+    const missing = await agentsMissingIn(path);
     const conductor = createHerdrConductor(
       {
         slug: subtask.slug,
@@ -1399,19 +1752,30 @@ export function createLanes(context: SplitContext): Lanes {
         kind: options.kind,
         env,
         models: options.models,
-        agents: options.agents,
+        agents: agentsAvailable(missing),
         clashes: context.clashes ?? null,
+        defaultAgent: context.defaultAgent ?? null,
         parent: options.slug,
       },
       deps,
     );
     await conductor.setup();
+    if (missing.length) {
+      const names = missing.map(function describe([role, agent]) {
+        return `${role} (${agent})`;
+      });
+      const warning = `${subtask.slug}: ${names.join(", ")} not in its worktree (uncommitted or ignored in the checkout); those roles start without their agent`;
+      conductor.log(`warning: ${warning}`);
+      await conductor.notify(`${label}: check the mapped agents`, warning);
+    }
     const records = await phaseRecords(deps.files, workDir, subtask.slug, LANE_RECORDS);
     const verifyCommand = commandFor("verify", laneOptions(subtask.slug));
-    const from = fresh ? "implement" : resumePhase(records, verifyCommand);
+    const tree = (await deps.tree(path)) ?? "";
+    const from = fresh ? "implement" : resumePhase(records, verifyCommand, tree);
+    const passed = fresh ? [] : checksPassedSinceFix(records, verifyCommand, tree);
     await conductor.ensure(STAGES.implement.role);
     if (from !== "publish") await conductor.ensure(STAGES[from].role);
-    return { conductor, from };
+    return { conductor, from, passed };
   }
 
   async function ready(conductor: HerdrConductor, slug: string): Promise<Outcome> {
@@ -1422,19 +1786,51 @@ export function createLanes(context: SplitContext): Lanes {
     return { status: "ready", phase: "publish" };
   }
 
-  async function awaitPublish(subtask: Subtask): Promise<string> {
-    const branch = await publishedBranch(git, repo, subtask.slug);
+  /**
+   * Tells whether the conductor published the lane, in this run or an earlier one: its
+   * `publish.done` says DONE (pushed, PR open) after the lane's last fix, and git agrees: the
+   * branch still exists, was pushed, and its worktree, if any, has nothing left to commit.
+   */
+  async function publishedByConductor(slug: string): Promise<boolean> {
+    const dir = join(workDir, slug, "swarm");
+    const [text, at, fixAt] = await Promise.all([
+      deps.files.read(join(dir, "publish.done")),
+      deps.files.modified(join(dir, "publish.done")),
+      deps.files.modified(join(dir, "dev.done")),
+    ]);
+    const done = parseVerdict(text)?.verdict === STAGES.implement.pass;
+    const recorded = done && at !== null && (fixAt === null || at > fixAt);
+    if (!publishedHere.has(slug) && !recorded) return false;
+    return (await branchPushed(git, repo, slug)) && (await worktreeClean(git, repo, slug));
+  }
+
+  /** The branch of a published lane: one the conductor published, or one git shows pushed. */
+  async function published(subtask: Subtask): Promise<string | null> {
+    if (await publishedByConductor(subtask.slug)) return laneBranch(subtask.slug);
+    return publishedBranch(git, repo, subtask.slug);
+  }
+
+  /**
+   * Waits until the lane is published. A pushed lane held back only by uncommitted changes gets
+   * one notification listing them, so the user commits or drops them rather than waiting unaware.
+   */
+  async function awaitPublish(subtask: Subtask, told = false): Promise<string> {
+    const branch = await published(subtask);
     if (branch) return branch;
+    const left = told ? [] : await uncommittedLeft(git, repo, subtask.slug);
+    if (left.length)
+      await umbrella.notify(
+        `${label}: ${subtask.slug} has changes nobody committed`,
+        `${laneBranch(subtask.slug)} is pushed, but these changes aren't committed: ${left.join(", ")}. Commit, ignore, or drop them; the sub-issues after it wait.`,
+      );
     await deps.sleep(PUBLISH_POLL_MS);
-    return awaitPublish(subtask);
+    return awaitPublish(subtask, told || left.length > 0);
   }
 
   return {
-    published(subtask) {
-      return publishedBranch(git, repo, subtask.slug);
-    },
+    published,
     async run(subtask, base) {
-      const { conductor, from } = await exclusive(function prepareLane() {
+      const { conductor, from, passed } = await exclusive(function prepareLane() {
         return prepare(subtask, base);
       });
       const lane = laneOptions(subtask.slug);
@@ -1445,14 +1841,16 @@ export function createLanes(context: SplitContext): Lanes {
       const reviewed =
         from === "publish"
           ? ({ status: "ready", phase: "publish" } as const)
-          : await runPipeline({ ...lane, from }, conductor);
+          : await runPipeline({ ...lane, from }, conductor, passed);
       const outcome = await finish(reviewed, lane, conductor);
       conductor.log(summary(outcome, subtask.slug, laneResume(options)));
-      if (outcome.status === "ready" && outcome.verdict !== PUBLISHED)
-        return ready(conductor, subtask.slug);
-      return outcome;
+      if (outcome.verdict === PUBLISHED) publishedHere.add(subtask.slug);
+      if (outcome.verdict === PUBLISHED || reviewed.status !== "ready") return outcome;
+      return ready(conductor, subtask.slug);
     },
-    awaitPublish,
+    awaitPublish(subtask) {
+      return awaitPublish(subtask);
+    },
     log(message) {
       umbrella.log(message);
     },
@@ -1505,10 +1903,10 @@ function claudeConfigDir(env: Record<string, string>): string {
   return env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
 }
 
-/** Where the catalog's command files are installed for a kind. */
+/** Where each kind reads the catalog's command files: its config dir's `commands`. */
 function catalogCommandsDir(kind: Kind, env: Record<string, string>): string {
   if (kind === "claude") return join(claudeConfigDir(env), "commands");
-  return join(homedir(), ".config", "opencode", "commands");
+  return join(env.XDG_CONFIG_HOME || join(homedir(), ".config"), "opencode", "commands");
 }
 
 /** The files in a repository that define its own command or skill called `name`. */
@@ -1517,46 +1915,136 @@ function projectCommandFiles(kind: Kind, name: string): string[] {
   return [`.opencode/commands/${name}.md`, `.opencode/command/${name}.md`];
 }
 
-/** The workflow commands the catalog installed that the repository also defines. */
-async function findClashes(
+/** Reads a text file, or resolves with null when it does not exist. */
+export type ReadText = (file: string) => Promise<string | null>;
+
+/**
+ * The workflow commands the catalog installed that the repository defines differently. A
+ * project file identical to the catalog's is the catalog installed into the project, not a clash.
+ */
+export async function findClashes(
   repo: string,
   kind: Kind,
   env: Record<string, string>,
+  read: ReadText = readIfExists,
 ): Promise<Clashes> {
   const commandsDir = catalogCommandsDir(kind, env);
   const found = await Promise.all(
     WORKFLOW_COMMANDS.map(async function clashOf(name): Promise<string[]> {
-      if ((await readIfExists(join(commandsDir, `${name}.md`))) === null) return [];
+      const ours = await read(join(commandsDir, `${name}.md`));
+      if (ours === null) return [];
       const theirs = await Promise.all(
-        projectCommandFiles(kind, name).map(function read(file) {
-          return readIfExists(join(repo, file));
+        projectCommandFiles(kind, name).map(function readTheirs(file) {
+          return read(join(repo, file));
         }),
       );
-      return theirs.some(function exists(text) {
-        return text !== null;
+      return theirs.some(function differs(text) {
+        return text !== null && text !== ours;
       })
         ? [name]
         : [];
     }),
   );
-  return { names: found.flat(), commandsDir };
+  const target = await realpath(commandsDir).catch(function asGiven() {
+    return commandsDir;
+  });
+  return { names: found.flat(), commandsDir, readable: [...new Set([commandsDir, target])] };
 }
 
-/** What keeps the mapped agents from their roles: the repository's agent, else the user's. */
-async function checkAgents(
+/**
+ * The default `agent` Claude Code sessions in the repository start as, from the settings files in
+ * precedence order (local, project, user), or null when none sets one.
+ */
+export async function defaultAgent(
+  repo: string,
+  env: Record<string, string>,
+  read: ReadText = readIfExists,
+): Promise<string | null> {
+  const files = [
+    join(repo, ".claude", "settings.local.json"),
+    join(repo, ".claude", "settings.json"),
+    join(claudeConfigDir(env), "settings.json"),
+  ];
+  const agents = await Promise.all(
+    files.map(async function agentIn(file) {
+      const text = await read(file);
+      if (text === null) return null;
+      try {
+        const { agent } = JSON.parse(text) as { agent?: unknown };
+        return typeof agent === "string" && agent ? agent : null;
+      } catch {
+        return null;
+      }
+    }),
+  );
+  return (
+    agents.find(function isSet(agent) {
+      return agent !== null;
+    }) ?? null
+  );
+}
+
+/** The Markdown files under a folder, at any depth; none when it does not exist. */
+async function markdownFiles(dir: string): Promise<string[]> {
+  try {
+    const entries = await readdir(dir, { recursive: true });
+    return entries
+      .filter(function isMarkdown(entry) {
+        return entry.endsWith(".md");
+      })
+      .map(function inDir(entry) {
+        return join(dir, entry);
+      });
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * The definition of the agent Claude Code knows as `name`: the first file under `dirs`, at any
+ * depth, whose frontmatter `name:` matches, as `--agent` resolves it. Null when none does.
+ */
+export async function findAgentDefinition(dirs: string[], name: string): Promise<string | null> {
+  const files = (await Promise.all(dirs.map(markdownFiles))).flat();
+  const texts = await Promise.all(files.map(readIfExists));
+  return (
+    texts.find(function named(text) {
+      return text !== null && frontmatterField(text, "name") === name;
+    }) ?? null
+  );
+}
+
+/**
+ * Checks the mapped agents, found by name in the repository's agents and then the user's.
+ * @returns warnings: an agent whose tools lack what its role's command needs, one defined
+ * elsewhere (a plugin) whose tools cannot be checked, and a verifier with a tools list. They never
+ * stop the run: a misread definition must not refuse a valid agent, and an agent that really
+ * lacks a tool stops in its tab, where the conductor calls the user.
+ */
+export async function checkAgents(
   agents: RoleAgents,
   repo: string,
   env: Record<string, string>,
 ): Promise<string[]> {
-  const problems = await Promise.all(
-    (Object.entries(agents) as [Role, string][]).map(async function problemsOf([role, agent]) {
-      const definition =
-        (await readIfExists(join(repo, ".claude", "agents", `${agent}.md`))) ??
-        (await readIfExists(join(claudeConfigDir(env), "agents", `${agent}.md`)));
-      return agentProblems(role, agent, definition);
+  const dirs = [join(repo, ".claude", "agents"), join(claudeConfigDir(env), "agents")];
+  const warnings = await Promise.all(
+    (Object.entries(agents) as [Role, string][]).map(async function checkOne([role, agent]) {
+      const definition = await findAgentDefinition(dirs, agent);
+      if (definition === null)
+        return [
+          `${role}: no agent named ${agent} in ${dirs.join(" or ")}; if a plugin defines it, its tools are not checked`,
+        ];
+      const restricted = frontmatterField(definition, "tools") !== null;
+      const browser =
+        role === "verifier" && restricted
+          ? [
+              `verifier: ${agent} has a tools list; /verify signs in with the browser tools, so check they are in it`,
+            ]
+          : [];
+      return [...agentProblems(role, agent, definition), ...browser];
     }),
   );
-  return problems.flat();
+  return warnings.flat();
 }
 
 /** Runs the conductor from the command line and resolves with the exit code. */
@@ -1571,18 +2059,9 @@ async function main(argv: string[]): Promise<number> {
   if (!paths) return 2;
   const [repo, workDir] = paths;
   const env = inheritedEnv(process.env);
-  const problems = await checkAgents(options.agents, repo, env);
-  if (problems.length) {
-    console.error(
-      problems
-        .map(function line(problem) {
-          return `swarm: ${problem}`;
-        })
-        .join("\n"),
-    );
-    return 2;
-  }
+  const warnings = await checkAgents(options.agents, repo, env);
   const clashes = await findClashes(repo, options.kind, env);
+  const projectAgent = options.kind === "claude" ? await defaultAgent(repo, env) : null;
   const conductor = createHerdrConductor({
     slug: options.slug,
     repo,
@@ -1592,7 +2071,20 @@ async function main(argv: string[]): Promise<number> {
     models: options.models,
     agents: options.agents,
     clashes,
+    defaultAgent: projectAgent,
   });
+  warnings.forEach(function warn(warning) {
+    conductor.log(`warning: ${warning}`);
+  });
+  if (warnings.length)
+    await conductor.notify(
+      `${workspaceLabel(workDir, options.slug)}: check the mapped agents`,
+      warnings.join("\n"),
+    );
+  if (projectAgent)
+    conductor.log(
+      `sessions here start as the ${projectAgent} agent by default: roles not mapped with --agent start without it`,
+    );
   if (clashes.names.length)
     conductor.log(
       `this repository has its own ${clashes.names
@@ -1608,12 +2100,23 @@ async function main(argv: string[]): Promise<number> {
   );
   try {
     await conductor.setup();
+    const records = await phaseRecords(NODE_DEPS.files, workDir, options.slug, LANE_RECORDS);
+    const tree = (await NODE_DEPS.tree(repo)) ?? "";
+    const passed = checksPassedSinceFix(records, commandFor("verify", options), tree);
     const outcome: Outcome = (await resumesSplit(options, workDir))
       ? { status: "split", phase: "plan", verdict: "SPLIT" }
-      : await finish(await runPipeline(options, conductor), options, conductor);
+      : await finish(await runPipeline(options, conductor, passed), options, conductor);
     const { done, message } =
       outcome.status === "split"
-        ? await runSplit({ options, repo, workDir, env, clashes, umbrella: conductor })
+        ? await runSplit({
+            options,
+            repo,
+            workDir,
+            env,
+            clashes,
+            defaultAgent: projectAgent,
+            umbrella: conductor,
+          })
         : { done: outcome.status === "ready", message: summary(outcome, options.slug) };
     conductor.log(message);
     await conductor.notify(

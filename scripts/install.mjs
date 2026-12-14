@@ -677,10 +677,10 @@ for (const w of writes) {
     fs.mkdirSync(path.dirname(w.file), { recursive: true });
     fs.cpSync(w.dir, w.file, { recursive: true });
     if (names === "norse" || prefix) {
-      // Skill bodies may reference agent or command names.
+      // Skill bodies and scripts may reference agent or command names.
       for (const sk of fs.readdirSync(w.file, { recursive: true })) {
         const p = path.join(w.file, String(sk));
-        if (p.endsWith(".md"))
+        if (/\.(md|ts)$/.test(p))
           fs.writeFileSync(p, transform(fs.readFileSync(p, "utf8")));
       }
     }
