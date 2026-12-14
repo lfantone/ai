@@ -45,6 +45,7 @@ your user settings — `$CLAUDE_CONFIG_DIR/settings.json`, else `~/.claude/setti
   in an Opus session so their follow-up turns keep it.
 - `/plan` and `/verify` share names with Claude Code's own commands. The picker
   lists both and marks the catalog's with `(user)`; pick that one.
-- Ditto lists no `tools:`, so it inherits your session's MCP servers and finds the Chrome
-  DevTools tools under whatever name you registered them; `disallowedTools` keeps it from
+- Ditto lists no `tools:`, so it inherits your session's browser tools: Claude in Chrome
+  (start with `claude --chrome`, or `/chrome`; the swarm starts its verifier that way), else a
+  Chrome DevTools MCP under whatever name you registered it. `disallowedTools` keeps it from
   editing files or running commands. `/investigate` and `/plan` need the Atlassian MCP for Jira keys.
