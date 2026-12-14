@@ -2615,3 +2615,21 @@ test("lanes: a mapped agent the lane's worktree lacks is warned about, and its r
   assert.deepEqual(present.warnings, []);
   assert.equal(present.agent, "senior-developer");
 });
+
+test("setup: only the verifier starts with Claude in Chrome, and only in Claude Code", async () => {
+  // Arrange
+  const claude = fakeHerdr();
+  const opencode = fakeHerdr();
+
+  // Act
+  await startAll(conductorFor(claude, "claude"));
+  await startAll(conductorFor(opencode, "opencode"));
+
+  // Assert
+  const withChrome = (herdr: ReturnType<typeof fakeHerdr>) =>
+    callsOf(herdr.calls, "agent", "start")
+      .filter((call) => call.includes("--chrome"))
+      .map(([, , name]) => name);
+  assert.deepEqual(withChrome(claude), [agentName("OC-1", "verifier")]);
+  assert.deepEqual(withChrome(opencode), []);
+});

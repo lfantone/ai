@@ -72,6 +72,8 @@ in `swarm/<role>.tree`, only when the code didn't change while the role worked.
   tab, so the roles run on the Claude Code account and OpenCode config that started the swarm; its
   first log line names them.
 - Roles start in their tab on their first command, so a split run has no idle dev tabs.
+- The verifier starts with `--chrome` (Claude in Chrome) in Claude Code, so `/verify` can sign in
+  and drive web scenarios in the browser.
 - A command's own `model:` or `effort:` pin wins over its role's while it runs (`/investigate`,
   `/plan`, `/implement` pin theirs). Reused sessions keep the model they started with.
 - A role mapped with `--agent` starts as that agent (`claude --agent`), with `--model` still

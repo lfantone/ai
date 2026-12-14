@@ -90,13 +90,14 @@ export type Models = Record<Role, ModelChoice>;
 
 /**
  * Who a role starts as beyond its model: the agent the user mapped to it; whether a default agent
- * from the settings must be turned off (it would make every role that agent); and folders it must
- * be allowed to read.
+ * from the settings must be turned off (it would make every role that agent); folders it must be
+ * allowed to read; and whether it drives a browser (Claude in Chrome).
  */
 export interface Persona {
   agent?: string;
   clearDefaultAgent: boolean;
   readable: string[];
+  browser: boolean;
 }
 
 /** The repository's own agents the user mapped to roles (`--agent dev=senior-developer`). */
@@ -301,14 +302,15 @@ export const OPENCODE_MODELS: Record<string, string> = {
 };
 
 /**
- * Claude Code takes the model and effort as flags, and the role's agent when the user mapped one.
+ * Claude Code takes the model and effort as flags, the role's agent when the user mapped one, and
+ * `--chrome` for a role that drives a browser.
  * Any other role turns off a default `agent` setting, when one is set, which would make every role
  * that agent. Folders in `readable` get a read rule, not `--add-dir`, which asks the user to trust
  * each folder in every new session.
  */
 function claudeLaunch(
   { model, effort }: ModelChoice,
-  { agent, clearDefaultAgent, readable }: Persona,
+  { agent, clearDefaultAgent, readable, browser }: Persona,
 ): Launch {
   const settings = {
     ...(!agent && clearDefaultAgent ? { agent: "" } : {}),
@@ -321,6 +323,7 @@ function claudeLaunch(
       "--effort",
       effort,
       ...(agent ? ["--agent", agent] : []),
+      ...(browser ? ["--chrome"] : []),
       ...(Object.keys(settings).length ? ["--settings", JSON.stringify(settings)] : []),
     ],
     env: {},
@@ -582,6 +585,9 @@ const ROLE_SUBAGENTS: Record<Role, string[]> = {
   verifier: ["Ditto"],
   reviewer: ["Mewtwo"],
 };
+
+/** The roles that drive a browser: `/verify` signs in and runs web scenarios with Claude in Chrome. */
+const BROWSER_ROLES: readonly Role[] = ["verifier"];
 
 /** The tools every workflow command uses: files, the shell, and skills (ticket, forge, Bruno). */
 const BASE_TOOLS = ["Read", "Write", "Edit", "Bash", "Skill"];
@@ -1212,6 +1218,7 @@ function launchFor(session: Session, role: Role): Launch {
     agent: session.agents[role],
     clearDefaultAgent: session.defaultAgent !== null,
     readable,
+    browser: BROWSER_ROLES.includes(role),
   });
 }
 
