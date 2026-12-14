@@ -1314,6 +1314,15 @@ test("commands and the reviewer retain their explicit safety gates", () => {
           pattern: /Chrome DevTools MCP:[^\n]*`navigate_page`/,
         },
         {
+          name: "in OpenCode the browser tools are reached through execute",
+          pattern:
+            /In OpenCode they sit inside `execute`, as `tools\.<server>\.<name>`/,
+        },
+        {
+          name: "OpenCode Browse waits and reads the console with its own tools",
+          pattern: /OpenCode Browse \(`browse`\):[^;]*`wait_for`[^;]*`console`/,
+        },
+        {
           name: "OpenCode Browse outside OpenCode is driven through execute",
           pattern: /outside OpenCode only `tabs` and `execute`/,
         },
