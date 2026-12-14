@@ -97,6 +97,7 @@ export interface Options {
   verify: string;
   models: Models;
   parallel: number;
+  publish: boolean;
 }
 
 export interface Verdict {
@@ -282,7 +283,7 @@ export const STAGES: Record<Phase, Stage> = {
 export const USAGE = [
   "usage: swarm <slug> [ticket] [--kind claude|opencode] [--from <phase>] [--rounds <n>]",
   "             [--verify <target>] [--model <role>=<model>]... [--effort <role>=<level>]...",
-  "             [--parallel <n>]",
+  "             [--parallel <n>] [--publish]",
 ].join("\n");
 
 /** The file in a run's swarm dir where the lead lists the sub-issues of a split. */
@@ -387,6 +388,7 @@ export function parseArgs(argv: string[]): Options {
       model: { type: "string", multiple: true },
       effort: { type: "string", multiple: true },
       parallel: { type: "string", default: "3" },
+      publish: { type: "boolean", default: false },
     },
   });
   const [slug, ...ticket] = positionals;
@@ -407,6 +409,7 @@ export function parseArgs(argv: string[]): Options {
     verify: values.verify,
     models: modelsFrom(values.model, values.effort),
     parallel,
+    publish: values.publish,
   };
 }
 
@@ -638,6 +641,26 @@ export async function phaseRecords(
   return Object.fromEntries(entries.flat());
 }
 
+/** The verdict of a change the conductor published. */
+export const PUBLISHED = "PUBLISHED";
+
+/**
+ * Publishes a verified and reviewed change: sends `/publish <slug>` to the developer, who commits,
+ * pushes, and opens the PR. Only for a run started with `--publish`, which is the user's yes.
+ */
+export async function publishChange(conductor: Conductor, slug: string): Promise<Outcome> {
+  const result = await conductor.step(STAGES.implement.role, `/publish ${slug}`);
+  if (result.verdict === STAGES.implement.pass)
+    return { status: "ready", phase: "publish", verdict: PUBLISHED, reason: result.reason };
+  return { status: "stopped", phase: "publish", verdict: result.verdict, reason: result.reason };
+}
+
+/** A ready outcome published when the run has `--publish`; any other outcome as it is. */
+export function finish(outcome: Outcome, options: Options, conductor: Conductor): Promise<Outcome> {
+  if (outcome.status !== "ready" || !options.publish) return Promise.resolve(outcome);
+  return publishChange(conductor, options.slug);
+}
+
 /**
  * What the user reads at the end: what happened, why, and the command that resumes (for a lane,
  * the parent run's).
@@ -648,6 +671,10 @@ export function summary(
   resume = `swarm ${slug} --from ${outcome.phase}`,
 ): string {
   const said = outcome.reason ? `${outcome.verdict}: ${outcome.reason}` : outcome.verdict;
+  if (outcome.status === "ready" && outcome.verdict === PUBLISHED)
+    return `${slug} is published${outcome.reason ? `: ${outcome.reason}` : "."}`;
+  if (outcome.phase === "publish" && outcome.status === "stopped")
+    return `publish stopped with ${said}. See the dev tab, then run /publish ${slug} there.`;
   switch (outcome.status) {
     case "ready":
       return `${slug} is verified and reviewed: run /publish ${slug} in the dev tab.`;
@@ -1263,14 +1290,20 @@ export function createLanes(context: SplitContext): Lanes {
       const { conductor, from } = await exclusive(function prepareLane() {
         return prepare(subtask, base);
       });
-      if (from === "publish") {
+      const lane = laneOptions(subtask.slug);
+      if (from === "publish")
         conductor.log(`${subtask.slug}: verified and reviewed in an earlier run`);
-        return ready(conductor, subtask.slug);
-      }
-      if (from !== "implement") conductor.log(`${subtask.slug}: resuming at ${from}`);
-      const outcome = await runPipeline({ ...laneOptions(subtask.slug), from }, conductor);
+      if (from !== "implement" && from !== "publish")
+        conductor.log(`${subtask.slug}: resuming at ${from}`);
+      const reviewed =
+        from === "publish"
+          ? ({ status: "ready", phase: "publish" } as const)
+          : await runPipeline({ ...lane, from }, conductor);
+      const outcome = await finish(reviewed, lane, conductor);
       conductor.log(summary(outcome, subtask.slug, laneResume(options)));
-      return outcome.status === "ready" ? ready(conductor, subtask.slug) : outcome;
+      if (outcome.status === "ready" && outcome.verdict !== PUBLISHED)
+        return ready(conductor, subtask.slug);
+      return outcome;
     },
     awaitPublish,
     log(message) {
@@ -1290,6 +1323,8 @@ export function splitSummary(
     const outcome = outcomes.get(slug);
     if (branch) return `${slug}: published on ${branch}`;
     if (!outcome) return `${slug}: never started`;
+    if (outcome.verdict === PUBLISHED)
+      return `${slug}: published (${outcome.reason || "see its dev tab"})`;
     if (outcome.status === "ready")
       return `${slug}: verified and reviewed, run /publish ${slug} in its dev tab`;
     return `${slug}: ${summary(outcome, slug, laneResume(options))}`;
@@ -1347,7 +1382,7 @@ async function main(argv: string[]): Promise<number> {
     await conductor.setup();
     const outcome: Outcome = (await resumesSplit(options, workDir))
       ? { status: "split", phase: "plan", verdict: "SPLIT" }
-      : await runPipeline(options, conductor);
+      : await finish(await runPipeline(options, conductor), options, conductor);
     const { done, message } =
       outcome.status === "split"
         ? await runSplit({ options, repo, workDir, env, umbrella: conductor })
