@@ -76,13 +76,15 @@ export interface ModelChoice {
 export type Models = Record<Role, ModelChoice>;
 
 /**
- * The role that runs a phase, the verdict that ends it, and the verdict that sends it back to the
- * developer.
+ * The role that runs a phase, the verdict that ends it, the verdict that sends it back to the
+ * developer, and the one that sends it back only while rounds are left (`polish`: nits that never
+ * block the change).
  */
 interface Stage {
   role: Role;
   pass: string;
   retry?: string;
+  polish?: string;
   split?: string;
 }
 
@@ -221,7 +223,8 @@ export const ROLES: Record<Role, RoleSpec> = {
     title: "reviewer",
     fresh: true,
     verdicts: {
-      CLEAN: "your verdict is approve or approve-with-nits",
+      CLEAN: "your verdict is approve, with no open findings",
+      NITS: "your verdict is approve-with-nits: only nits are open",
       CHANGES: "your verdict is request-changes",
       STOPPED,
     },
@@ -273,7 +276,7 @@ export const STAGES: Record<Phase, Stage> = {
   plan: { role: "lead", pass: "DONE", split: "SPLIT" },
   implement: { role: "dev", pass: "DONE" },
   verify: { role: "verifier", pass: "PASS", retry: "FAIL" },
-  inspect: { role: "reviewer", pass: "CLEAN", retry: "CHANGES" },
+  inspect: { role: "reviewer", pass: "CLEAN", retry: "CHANGES", polish: "NITS" },
 };
 
 export const USAGE = [
@@ -499,7 +502,8 @@ function statusOf({ verdict }: Verdict): Status {
 
 /**
  * Runs one phase. A phase with a retry verdict loops: on a retry the developer fixes it and the
- * phase runs again, up to `rounds` times.
+ * phase runs again, up to `rounds` times. Nits loop the same way, but nits left after the last
+ * round pass.
  * @returns null when the phase passes, or the outcome that ends the pipeline.
  */
 async function runPhase(
@@ -508,12 +512,17 @@ async function runPhase(
   conductor: Conductor,
   round = 1,
 ): Promise<Outcome | null> {
-  const { role, pass, retry, split } = STAGES[phase];
+  const { role, pass, retry, polish, split } = STAGES[phase];
   if (retry) conductor.log(`${phase}: round ${round} of ${options.rounds}`);
   const result = await conductor.step(role, commandFor(phase, options));
   if (result.verdict === pass) return null;
   if (split && result.verdict === split) return endAt("split", phase, result);
-  if (result.verdict !== retry) return endAt(statusOf(result), phase, result);
+  const nits = polish !== undefined && result.verdict === polish;
+  if (result.verdict !== retry && !nits) return endAt(statusOf(result), phase, result);
+  if (round === options.rounds && nits) {
+    conductor.log(`${phase}: nits left after the last round; they do not block the change`);
+    return null;
+  }
   if (round === options.rounds) return endAt("exhausted", phase, result);
   const fix = await conductor.step(STAGES.implement.role, commandFor("implement", options));
   if (fix.verdict !== STAGES.implement.pass) return endAt("stopped", "implement", fix);
@@ -552,10 +561,15 @@ export type LaneRecords = Partial<Record<"plan" | "implement" | "verify" | "insp
 /** The phases whose records decide where a lane resumes. */
 export const LANE_RECORDS = ["plan", "implement", "verify", "inspect"] as const;
 
+/** Tells whether a review verdict sends the change back to the developer: findings or nits. */
+function hasReviewFindings(verdict: string): boolean {
+  return verdict === STAGES.inspect.retry || verdict === STAGES.inspect.polish;
+}
+
 /** Where a lane goes after review: done on a clean review, back to the developer on findings. */
 function afterReview({ verdict }: PhaseRecord): Phase | "publish" {
   if (verdict === STAGES.inspect.pass) return "publish";
-  if (verdict === STAGES.inspect.retry) return "implement";
+  if (hasReviewFindings(verdict)) return "implement";
   return "inspect";
 }
 
@@ -579,7 +593,7 @@ function afterFix(
 ): Phase | "publish" {
   if (verify.verdict !== STAGES.verify.pass || !inspect || inspect.at < verify.at) return "verify";
   if (inspect.at > fix.at) return afterReview(inspect);
-  return inspect.verdict === STAGES.inspect.retry ? "inspect" : "verify";
+  return hasReviewFindings(inspect.verdict) ? "inspect" : "verify";
 }
 
 /**

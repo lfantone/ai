@@ -3,10 +3,11 @@
 ## Pipeline
 
 - Pipeline: `/investigate` (po) → `/plan` (lead) → `/implement` (dev) → `/verify` (verifier,
-  FAIL → `/implement` → again) → `/inspect` (reviewer, request-changes → `/implement` → again).
+  FAIL → `/implement` → again) → `/inspect` (reviewer, request-changes or approve-with-nits →
+  `/implement` → again). Nits still open after the last round don't block the change.
 - Before each command a role gets a one-line brief: its role, the slug, and, when the command
   is completely done, one line in `<work dir>/swarm/<role>.done`: a verdict word (`DONE`,
-  `PASS`/`FAIL`/`BLOCKED`, `CLEAN`/`CHANGES`, or `STOPPED`), then a short reason. The conductor
+  `PASS`/`FAIL`/`BLOCKED`, `CLEAN`/`NITS`/`CHANGES`, or `STOPPED`), then a short reason. The conductor
   decides on the word only; the reason goes to its log and its final notification.
 - A role that settles without that file is waiting for the user: the commands' HARD STOPs
   (ticket and plan approval, the verify environment) and permission prompts land there.
@@ -37,8 +38,8 @@ last command each role took up in `swarm/<role>.sent`.
   gets the command again. To force a resend, delete the role's `.sent` or stop the agent.
 - A split run with `--from implement` or later goes straight to the lanes: approved sub-issue
   plans and published sub-issues are skipped. Each other lane resumes in the pipeline's order from
-  its verdict files: at implement for new work (a plan approved after the last fix) or findings
-  newer than the last fix, at verify after a fix that verify has not seen or against another
+  its verdict files: at implement for new work (a plan approved after the last fix) or findings or
+  nits newer than the last fix, at verify after a fix that verify has not seen or against another
   `--verify` target, at inspect after a fix for review findings, or straight to "run `/publish`".
   A lane whose worktree is gone, or any lane of a run started at plan or earlier, starts at
   implement.

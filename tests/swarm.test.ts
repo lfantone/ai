@@ -129,6 +129,36 @@ test("runPipeline: a retry verdict sends the phase to the developer and runs it 
   ]);
 });
 
+test("runPipeline: review nits go to the developer and the reviewer looks again", async () => {
+  // Arrange
+  const { inspect } = STAGES;
+  const { conductor, steps } = scriptedConductor({
+    [inspect.role]: [`${inspect.polish} two test nits`, inspect.pass],
+  });
+
+  // Act
+  const outcome = await runPipeline({ ...OPTIONS, from: "inspect" }, conductor);
+
+  // Assert
+  assert.equal(outcome.status, "ready");
+  assert.deepEqual(steps, [stepOf("inspect"), stepOf("implement"), stepOf("inspect")]);
+});
+
+test("runPipeline: nits still open after the last round do not block the change", async () => {
+  // Arrange
+  const { inspect } = STAGES;
+  const { conductor, steps } = scriptedConductor({
+    [inspect.role]: [`${inspect.polish} two nits`, `${inspect.polish} one nit left`],
+  });
+
+  // Act
+  const outcome = await runPipeline({ ...OPTIONS, from: "inspect", rounds: 2 }, conductor);
+
+  // Assert
+  assert.equal(outcome.status, "ready");
+  assert.deepEqual(steps, [stepOf("inspect"), stepOf("implement"), stepOf("inspect")]);
+});
+
 test("runPipeline: a phase still failing after the last round ends exhausted with its verdict and reason", async () => {
   // Arrange
   const { verify } = STAGES;
@@ -1077,6 +1107,22 @@ test("resumePhase: a lane resumes where the pipeline left it, in the pipeline's 
       },
     ],
     [
+      "review nits",
+      {
+        implement: at(implement.pass, 1),
+        verify: at(verify.pass, 2),
+        inspect: at(inspect.polish!, 3),
+      },
+    ],
+    [
+      "review nits fixed",
+      {
+        implement: at(implement.pass, 4),
+        verify: at(verify.pass, 2),
+        inspect: at(inspect.polish!, 3),
+      },
+    ],
+    [
       "findings again after a review fix",
       {
         implement: at(implement.pass, 4),
@@ -1134,6 +1180,8 @@ test("resumePhase: a lane resumes where the pipeline left it, in the pipeline's 
     ["review findings", "implement"],
     ["review findings fixed", "inspect"],
     ["clean after a review fix", "publish"],
+    ["review nits", "implement"],
+    ["review nits fixed", "inspect"],
     ["findings again after a review fix", "implement"],
     ["clean", "publish"],
     ["implemented again after a clean review", "verify"],
