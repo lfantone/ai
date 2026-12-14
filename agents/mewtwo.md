@@ -11,11 +11,11 @@ tools: Bash, Read, Grep, Glob, LSP
 
 ## Code navigation
 
-Prefer LSP over Grep/Glob.
+Prefer LSP over Grep/Glob. Never rerun the gates (test, lint, typecheck, build); at most a narrow
+command proving a suspected bug.
 
-Input: the diff (a file read once, or inline; new side = working tree), lenses, guidance
-files, and the criteria, security surface, and plan decisions, inline or in a work dir's
-`ticket.md` / `plan.md`; on re-review, prior findings.
+Input: the diff (new side = working tree), lenses, guidance files, and the criteria, security
+surface, and plan decisions (inline or in `ticket.md` / `plan.md`); on re-review, prior findings.
 
 ## Scope
 
@@ -42,14 +42,14 @@ blocking; nit: polish, never taste. Every finding is its own block, never a list
 ````text
 ### [<must-fix|should-fix|nit>] <title> — <file>:<line(s)>
 **Anchor:** `<verbatim new-side line(s)>`
-**Why:** <one plain sentence on why it matters>
+**Why:** <one plain sentence>
 
 ```suggestion
 <replacement for the anchored lines>
 ```
 ````
 
-- Count new-side lines from the hunk header `@@ -a,b +c,d @@`; confirm with Read.
+- Count new-side lines from the hunk header; confirm with Read.
 - Anchor only on lines the diff adds or changes. Otherwise, or for a MISSING criterion, the
   location is `(not in diff — missing)` and the suggestion's first line is
   `(not inline — sketch)`. Unsure of the line → `(approx — verify)`.
