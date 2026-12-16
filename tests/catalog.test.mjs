@@ -1173,6 +1173,11 @@ test("commands and the reviewer retain their explicit safety gates", () => {
           pattern: /- \*\*Security surface\*\* —/,
         },
         {
+          name: "a yes to mutate a shared environment is never saved",
+          pattern:
+            /nor\s+a\s+yes\s+to\s+mutate\s+a\s+shared\s+environment/,
+        },
+        {
           name: "the verify environment is settled with the plan",
           pattern:
             /- \*\*Verify environment\*\* —[\s\S]*`environment\.md`[\s\S]*ask\s+what\s+they\s+lack\s+now/,
@@ -1217,6 +1222,11 @@ test("commands and the reviewer retain their explicit safety gates", () => {
           name: "a gate run is recorded against the working tree",
           pattern: /`gates\.md`[\s\S]*git write-tree/,
         },
+        {
+          name: "only a full, green gate run is recorded as a pass",
+          pattern:
+            /PASS\s+only\s+when\s+each\s+gate\s+ran\s+in\s+full\s+and\s+exited\s+0/,
+        },
       ],
     },
     {
@@ -1225,7 +1235,16 @@ test("commands and the reviewer retain their explicit safety gates", () => {
         {
           name: "a settled environment is never asked about again",
           pattern:
-            /\*\*Verify environment\*\*,\s+then\s+`environment\.md`[\s\S]*Never\s+ask\s+what\s+they\s+settle/,
+            /\*\*Verify\s+environment\*\*,\s+`environment\.md`[\s\S]*Never\s+ask\s+what\s+they\s+settle/,
+        },
+        {
+          name: "the target given wins over the plan's",
+          pattern: /Read\s+the\s+target\s+given,\s+the\s+plan's[\s\S]*the\s+earlier\s+one\s+wins,\s+and\s+no\s+target\s+means\s+local/,
+        },
+        {
+          name: "another checkout's server is never tested",
+          pattern:
+            /only\s+if\s+its\s+process\s+runs\s+from\s+this\s+checkout;\s+else\s+start\s+your\s+own/,
         },
         {
           name: "a missing environment fact stops for the user",
@@ -1234,16 +1253,16 @@ test("commands and the reviewer retain their explicit safety gates", () => {
         {
           name: "mutating a shared environment needs a yes for the ticket",
           pattern:
-            /mutating\s+scenarios\s+there\s+need\s+a\s+yes\s+for\s+this\s+ticket/,
+            /mutating\s+scenarios\s+there\s+need\s+a\s+yes\s+for\s+this\s+ticket,\s+never\s+saved/,
         },
         {
           name: "the user signs in unless the environment lets the verifier",
           pattern:
-            /sign\s+in\s+as\s+the\s+named\s+one\s+if\s+`environment\.md`\s+lets\s+you,\s+else\s+ask/,
+            /if\s+it\s+is\s+a\s+local\s+test\s+account\s+`environment\.md`\s+allows,\s+else\s+ask/,
         },
         {
           name: "a saved environment holds no secret",
-          pattern: /never\s+the\s+secret/,
+          pattern: /never\s+a\s+secret/,
         },
         {
           name: "shared environments are not disposable",
@@ -1278,6 +1297,11 @@ test("commands and the reviewer retain their explicit safety gates", () => {
             /skip them when the last line of `gates\.md`[\s\S]*this tree's id/,
         },
         {
+          name: "a recorded pass must cover the full gates",
+          pattern:
+            /lists\s+the\s+project's\s+test,\s+lint,\s+and\s+typecheck\s+in\s+full/,
+        },
+        {
           name: "a failed verification stops shipping",
           pattern: /a FAIL stops here/,
         },
@@ -1300,6 +1324,11 @@ test("commands and the reviewer retain their explicit safety gates", () => {
     {
       file: "commands/inspect.md",
       requirements: [
+        {
+          name: "failing gates are a must-fix",
+          pattern:
+            /`gates\.md`\s+ends\s+in\s+FAIL,\s+add\s+a\s+must-fix/,
+        },
         {
           name: "publishing waits for a reply",
           pattern: /Publish — HARD STOP/,
@@ -1351,8 +1380,12 @@ test("commands and the reviewer retain their explicit safety gates", () => {
           pattern: /outside OpenCode only `tabs` and `execute`/,
         },
         {
-          name: "no browser blocks at once",
-          pattern: /`blocked: no browser tools` immediately/,
+          name: "no working browser blocks",
+          pattern: /None\s+works\s+→\s+return\s+`blocked: no browser tools`/,
+        },
+        {
+          name: "a listed browser that does not answer falls through to the next",
+          pattern: /whose\s+first\s+call\s+works[\s\S]*on\s+an\s+error\s+try\s+the\s+next/,
         },
       ],
     },

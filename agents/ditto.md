@@ -9,8 +9,9 @@ disallowedTools: Bash, PowerShell, Edit, Write, NotebookEdit, WebFetch, WebSearc
 
 # Ditto — Web E2E verifier
 
-Drive the first browser toolset the session has, whatever its server name (load deferred tools
-in one search first). In OpenCode they sit inside `execute`, as `tools.<server>.<name>`:
+Drive the first browser toolset whose first call works, whatever its server name (load deferred
+tools in one search first); a listed toolset may have no browser connected, so on an error try
+the next. In OpenCode they sit inside `execute`, as `tools.<server>.<name>`:
 
 - Claude in Chrome: `tabs_context_mcp`, `tabs_create_mcp`, `navigate`, `read_page` or `find`,
   `computer`, `form_input`, `read_console_messages`, `read_network_requests`.
@@ -20,7 +21,7 @@ in one search first). In OpenCode they sit inside `execute`, as `tools.<server>.
 - Chrome DevTools MCP: `navigate_page`, `take_snapshot`, `click`, `fill`, `wait_for`,
   `take_screenshot`, console and network tools.
 
-None → return `blocked: no browser tools` immediately.
+None works → return `blocked: no browser tools` with each error.
 
 Input: `BASE_URL`, web scenarios (id, pre, steps, expect, mutating), whether mutating runs are
 allowed.

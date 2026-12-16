@@ -133,7 +133,8 @@ export interface Options {
   kind: Kind;
   from: Phase;
   rounds: number;
-  verify: string;
+  /** The target the user asked for; null leaves it to the plan. */
+  verify: string | null;
   models: Models;
   parallel: number;
   publish: boolean;
@@ -202,7 +203,11 @@ export interface Context {
   clashes?: Clashes | null;
   defaultAgent?: string | null;
   parent?: string;
+  verifyTurn?: Turn;
 }
+
+/** Runs a task when its turn comes. */
+export type Turn = <T>(task: () => Promise<T>) => Promise<T>;
 
 /**
  * What a conductor remembers about its own run: the agents it started, and whether it has sent a
@@ -488,7 +493,7 @@ export function parseArgs(argv: string[]): Options {
       kind: { type: "string", default: "claude" },
       from: { type: "string", default: "investigate" },
       rounds: { type: "string", default: "3" },
-      verify: { type: "string", default: "local" },
+      verify: { type: "string" },
       model: { type: "string", multiple: true },
       effort: { type: "string", multiple: true },
       parallel: { type: "string", default: "3" },
@@ -516,7 +521,7 @@ export function parseArgs(argv: string[]): Options {
     kind: values.kind,
     from: values.from,
     rounds,
-    verify: values.verify,
+    verify: values.verify ?? null,
     models: modelsFrom(values.model, values.effort),
     parallel,
     publish: values.publish,
@@ -548,10 +553,15 @@ export function commandFor(phase: Phase, { slug, ticket, verify }: Options): str
     case "implement":
       return `/implement ${slug}`;
     case "verify":
-      return `/verify ${verify} ${slug}`;
+      return verify ? `/verify ${verify} ${slug}` : `/verify ${slug}`;
     case "inspect":
       return "/inspect";
   }
+}
+
+/** The verify command a pass must have run to count; none when the user asked for no target. */
+function requiredVerify(options: Options): string | undefined {
+  return options.verify ? commandFor("verify", options) : undefined;
 }
 
 /** The workflow commands a repository could also define, by name. */
@@ -773,8 +783,9 @@ interface PhaseResult {
 /**
  * Runs one phase. A phase with a retry verdict loops: on a retry the developer fixes it and the
  * phase runs again, up to `rounds` times. Nits loop the same way, but nits left after the last
- * round pass, as do any nits when `acceptNits` (their fix would cost another verify); the role's
- * verdict is then settled to the pass so a rerun does not reopen them.
+ * round pass, as do nits found first thing when `acceptNits` (their fix would cost another verify;
+ * once a fix has changed the code, verify is owed anyway). The role's verdict is then settled to
+ * the pass so a rerun does not reopen them.
  */
 async function runPhase(
   phase: Phase,
@@ -802,7 +813,7 @@ async function runPhase(
   const fix = await conductor.step(STAGES.implement.role, commandFor("implement", options));
   if (fix.verdict !== STAGES.implement.pass)
     return { outcome: endAt("stopped", "implement", fix), fixes };
-  return runPhase(phase, options, conductor, round + 1, acceptNits);
+  return runPhase(phase, options, conductor, round + 1);
 }
 
 /** The phases that check a change; each one's fixes can invalidate the other's pass. */
@@ -911,15 +922,16 @@ function onTree(record: PhaseRecord, tree: string | undefined): boolean {
 
 /**
  * Tells whether verify passed after the lane's last fix, against `verifyCommand` (a pass against
- * another target does not count), on the current `tree` when known.
+ * another target does not count; without one, any target does), on the current `tree` when known.
  */
 export function verifiedSinceFix(
   { implement, verify }: LaneRecords,
-  verifyCommand: string,
+  verifyCommand: string | undefined,
   tree?: string,
 ): boolean {
   if (!implement || !isAfter(verify, implement)) return false;
-  const sameTarget = verify.command === undefined || verify.command === verifyCommand;
+  const sameTarget =
+    verifyCommand === undefined || verify.command === undefined || verify.command === verifyCommand;
   return verify.verdict === STAGES.verify.pass && sameTarget && onTree(verify, tree);
 }
 
@@ -939,7 +951,7 @@ function reviewedSinceFix({ implement, inspect }: LaneRecords, tree?: string): b
  */
 export function checksPassedSinceFix(
   records: LaneRecords,
-  verifyCommand: string,
+  verifyCommand: string | undefined,
   tree?: string,
 ): Check[] {
   return [
@@ -950,10 +962,12 @@ export function checksPassedSinceFix(
 
 /**
  * Tells whether the last `fix` was for a verify failure in reviewed code: the failure is newer than
- * the review, or its verdict is gone (a verify under way removes it) and the review was clean.
+ * the review, or its verdict is gone (a verify under way removes it) and the review was clean. A
+ * plan approved since the review makes the `fix` new work, which nobody has reviewed.
  */
-function fixedFailure({ verify, inspect }: LaneRecords, fix: PhaseRecord): boolean {
+function fixedFailure({ plan, verify, inspect }: LaneRecords, fix: PhaseRecord): boolean {
   if (!inspect || inspect.at > fix.at) return false;
+  if (plan && plan.at > inspect.at) return false;
   if (!verify) return inspect.verdict === STAGES.inspect.pass;
   return verify.verdict === STAGES.verify.retry && verify.at > inspect.at;
 }
@@ -968,7 +982,7 @@ function fixedFailure({ verify, inspect }: LaneRecords, fix: PhaseRecord): boole
  */
 export function resumePhase(
   records: LaneRecords,
-  verifyCommand: string,
+  verifyCommand: string | undefined,
   tree?: string,
 ): Phase | "publish" {
   const { plan, implement, verify, inspect } = records;
@@ -1477,7 +1491,8 @@ async function awaitVerdict(session: Session, role: Role, file: string): Promise
  * which differs from the session's when the lead plans a sub-issue. `record` names its files (the
  * role's, or `publish` for a publish, so it never reads as the role's own phase). The command is
  * recorded in `<record>.sent` once the agent took it up; a role still on it from the last run is
- * only waited for.
+ * only waited for. A verifier with a `verifyTurn` gets its command when the turn comes; one still
+ * on it holds the turn, so no other lane starts beside it.
  */
 async function step(
   session: Session,
@@ -1496,8 +1511,30 @@ async function step(
   if (stillOn) {
     session.log(`${name} is still on ${command} from the last run: waiting for it`);
     await session.files.remove(treeFile(file));
-    return awaitVerdict(session, role, file);
+    const verdict = awaitVerdict(session, role, file);
+    inTurn(session, role, function holdTurn() {
+      return verdict;
+    }).catch(function reportedByTheStep() {});
+    return verdict;
   }
+  return inTurn(session, role, function sendInTurn() {
+    return send(session, role, command, { slug, record, file, sent });
+  });
+}
+
+/** Runs a verifier's task when its lane's turn comes; any other task at once. */
+function inTurn<T>(session: Session, role: Role, task: () => Promise<T>): Promise<T> {
+  return role === STAGES.verify.role && session.verifyTurn ? session.verifyTurn(task) : task();
+}
+
+/** Sends a command to a role that is not on it: a new session if it is fresh, its brief, the command. */
+async function send(
+  session: Session,
+  role: Role,
+  command: string,
+  { slug, record, file, sent }: { slug: string; record: string; file: string; sent: string },
+): Promise<Verdict> {
+  const name = agentName(session.slug, role);
   await Promise.all([
     session.files.remove(file),
     session.files.remove(sent),
@@ -1665,7 +1702,7 @@ async function planSubtasks(
 }
 
 /** Runs tasks one at a time, in the order they arrive. */
-function createQueue() {
+function createQueue(): Turn {
   const state: { tail: Promise<unknown> } = { tail: Promise.resolve() };
   return function exclusive<T>(task: () => Promise<T>): Promise<T> {
     const run = state.tail.then(task);
@@ -1704,18 +1741,35 @@ function laneResume(options: Options): string {
  * resumes, its first tabs), so lanes starting together cannot both create the run's workspace, and
  * each reads its verdict files just before it runs. A lane the conductor published, in this run or
  * an earlier one, counts as published on its branch, whatever its worktree or remote still holds.
+ * Lanes verify one at a time: they share one browser profile, whose cookies ignore ports, so two
+ * apps on localhost would sign each other out.
  */
 export function createLanes(context: SplitContext): Lanes {
   const { options, repo, workDir, env, umbrella } = context;
   const deps: Deps = { ...NODE_DEPS, ...context.deps };
   const git = context.git ?? gitIn;
   const exclusive = createQueue();
+  const verifyQueue = createQueue();
+  const verifying = new Set<string>();
   const publishedHere = new Set<string>();
   const label = workspaceLabel(workDir, options.slug);
   const replanned = PHASES.indexOf(options.from) <= PHASES.indexOf("plan");
 
   function laneOptions(slug: string): Options {
     return { ...options, slug, ticket: slug };
+  }
+
+  /** A lane's place in the verify queue; it says so when another lane is verifying. */
+  function verifyTurnOf(slug: string): Turn {
+    return async function verifyTurn(task) {
+      if (verifying.size) umbrella.log(`${slug}: verify waits for ${[...verifying].join(", ")}`);
+      verifying.add(slug);
+      try {
+        return await verifyQueue(task);
+      } finally {
+        verifying.delete(slug);
+      }
+    };
   }
 
   /**
@@ -1773,6 +1827,7 @@ export function createLanes(context: SplitContext): Lanes {
         clashes: context.clashes ?? null,
         defaultAgent: context.defaultAgent ?? null,
         parent: options.slug,
+        verifyTurn: verifyTurnOf(subtask.slug),
       },
       deps,
     );
@@ -1786,7 +1841,7 @@ export function createLanes(context: SplitContext): Lanes {
       await conductor.notify(`${label}: check the mapped agents`, warning);
     }
     const records = await phaseRecords(deps.files, workDir, subtask.slug, LANE_RECORDS);
-    const verifyCommand = commandFor("verify", laneOptions(subtask.slug));
+    const verifyCommand = requiredVerify(laneOptions(subtask.slug));
     const tree = (await deps.tree(path)) ?? "";
     const from = fresh ? "implement" : resumePhase(records, verifyCommand, tree);
     const passed = fresh ? [] : checksPassedSinceFix(records, verifyCommand, tree);
@@ -2119,7 +2174,7 @@ async function main(argv: string[]): Promise<number> {
     await conductor.setup();
     const records = await phaseRecords(NODE_DEPS.files, workDir, options.slug, LANE_RECORDS);
     const tree = (await NODE_DEPS.tree(repo)) ?? "";
-    const passed = checksPassedSinceFix(records, commandFor("verify", options), tree);
+    const passed = checksPassedSinceFix(records, requiredVerify(options), tree);
     const outcome: Outcome = (await resumesSplit(options, workDir))
       ? { status: "split", phase: "plan", verdict: "SPLIT" }
       : await finish(await runPipeline(options, conductor, passed), options, conductor);

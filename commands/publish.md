@@ -24,9 +24,10 @@ I=$(mktemp) && cp "$(git rev-parse --git-path index)" "$I" && GIT_INDEX_FILE=$I 
 
 1. **Branch** — on the default branch, create `<type>/<slug>-<short-name>`. Never commit to
    the default branch.
-2. **Gates** — skip them when the last line of `gates.md` in the work dir is this tree's id with
-   PASS, and say so. Otherwise run the project's test, lint, and typecheck, append the result
-   the same way (id, PASS or FAIL, date, commands), and on failure stop with the output.
+2. **Gates** — skip them when the last line of `gates.md` in the work dir is this tree's id
+   with PASS and lists the project's test, lint, and typecheck in full, and say so. Otherwise
+   run the project's test, lint, and typecheck, append the result the same way (id, PASS or
+   FAIL, date, commands), and on failure stop with the output.
 3. **Commit** — stage only this work (`git status`, diff stat). Write the message by the repo's
    commit rules (AGENTS.md, commitlint, history), else Conventional Commits, and reference the
    ticket their way with the key from the slug or branch name; never count on a hook to add it.
