@@ -10,23 +10,27 @@ W=~/.agents/work/$(basename "$(git rev-parse --path-format=absolute --git-common
 ```
 
 Work dir: `<work root>/<slug>/`. Slug: given, else the one in the branch name, else the newest
-folder in the work root. Criteria come from `ticket.md`, surfaces from the plan's test plan;
-with neither, ask what behaviour proves the change.
+folder in the work root. Criteria come from `ticket.md`, surfaces from the test plan; with
+neither, ask what proves the change.
 
-## 1. Environment — HARD STOP
+## 1. Environment
 
-Ask once. Local: is the dev server running (URL), or should you start it (from AGENTS.md
-or the package scripts)? Other environment: base URL, and may mutating scenarios
-run? Never assume a shared environment is disposable; start or stop nothing outside local.
-If `AGENTS.md` declares a sign-in for the target, open BASE_URL with the browser tools, let
-the user sign in, and continue on their word; `Ditto` reuses that browser session. API
-scenarios don't share it: they need a credential the user hands over (`bruno-cli`'s signed-in
-requests), or are `BLOCKED`.
+Read the plan's **Verify environment**, then `environment.md` in the work root, then
+`AGENTS.md`; the earlier one wins. Never ask what they settle: start what is down their way
+(local only; on a free port if theirs is taken).
+
+HARD STOP only for a missing fact or a failed start: ask for all of it at once, and save it for
+the next ticket in `environment.md` (where a secret lives, never the secret). Never assume a
+shared environment is disposable: mutating scenarios there need a yes for this ticket. Start or
+stop nothing outside local.
+
+Web sign-in: open BASE_URL with the browser tools; only if signed out or on the wrong account,
+sign in as the named one if `environment.md` lets you, else ask the user. `Ditto` reuses
+that session; API scenarios need their own credential (`bruno-cli`), else `BLOCKED`.
 
 ## 2. Scenarios
 
-Keep them in `verify.md`, reusing existing ones: at least one per AC, plus the obvious edge
-case:
+Keep them in `verify.md`, reusing existing ones: one or more per AC, plus the edge case:
 
 ```text
 V1 · web|api|cli · mutating: yes|no · AC1
@@ -35,29 +39,26 @@ V1 · web|api|cli · mutating: yes|no · AC1
   expect: <one observable result>
 ```
 
-- Literal values only — no placeholders, no "or equivalent".
-- One outcome per expect; split either/or cases.
-- No conditional steps: a missing mechanism becomes `pre:` or "not verifiable here".
-- One surface per scenario.
+- Literal values, no placeholders.
+- One outcome per expect, one surface per scenario.
+- No conditional steps: a missing mechanism is a `pre:` or "not verifiable here".
 
-Show counts per surface and mutating, then wait for yes / adjust.
+Wait for a yes only when mutating runs aren't settled above.
 
 ## 3. Run
 
-- A server you start: run it in the background, poll health ~60 s, stop it after.
-- api: the `bruno-cli` skill; keep the collection in `bruno/` in the work dir so a rerun is
-  one `bru run`. Signed-in runs start with the preflight; a sign-in failure is `BLOCKED`,
-  not FAIL. cli: compare the command's output with the expect line.
+- A server you start: in the background, poll health ~60 s, stop it after.
+- api: the `bruno-cli` skill; collection in the work dir's `bruno/`. A sign-in failure
+  is `BLOCKED`, not FAIL. cli: compare output with expect.
 - web: spawn `Ditto` with BASE_URL, the web scenarios, and whether mutating is allowed. On
-  `blocked`, check routes over HTTP and flag degraded coverage.
-- Run api and web in parallel; retry a flaky failure once and say so.
+  `blocked`, check routes over HTTP and say so.
+- Run api and web in parallel; retry a flaky failure once.
 
 ## 4. Report
 
-Append a dated run to `verify.md`: environment, the tested working tree's id (below), one line
-per scenario (`V<n>: PASS | FAIL | BLOCKED — <evidence or reason>`), then PASS / FAIL /
-NOT VERIFIED per AC (a BLOCKED scenario leaves its AC not verified), plus warnings even when
-green.
+Append a dated run to `verify.md`: environment, the working tree's id (below), one line per
+scenario (`V<n>: PASS | FAIL | BLOCKED — <evidence or reason>`), then PASS / FAIL / NOT
+VERIFIED per AC (BLOCKED leaves its AC not verified), plus warnings.
 
 ```bash
 I=$(mktemp) && cp "$(git rev-parse --git-path index)" "$I" && GIT_INDEX_FILE=$I git add -A && GIT_INDEX_FILE=$I git write-tree; rm -f "$I"

@@ -10,14 +10,14 @@ carry.
                                └─ failures ──┴── open findings ◄───┘
 ```
 
-| Phase       | Command                         | Model           | Writes                                                                                       | Stops for you                        |
-| ----------- | ------------------------------- | --------------- | -------------------------------------------------------------------------------------------- | ------------------------------------ |
-| Investigate | `/investigate <key\|url\|text>` | Opus · high     | `ticket.md`: why, what, acceptance criteria, scope, how to drive it                          | approve the ticket; publish it       |
-| Plan        | `/plan [slug\|key]`             | Opus · high     | `plan.md`: decisions, design, work units, test plan, security surface                        | approve the plan                     |
-| Implement   | `/implement`                    | Sonnet · medium | code and unit tests; ticks units, logs deviations; gate runs in `gates.md`; `Machop` units   | a decision or criterion would change |
-| Verify      | `/verify [local\|env URL]`      | session         | `verify.md` + `bruno/`: scenarios, PASS / FAIL / NOT VERIFIED per criterion; web via `Ditto` | environment; scenarios               |
-| Publish     | `/publish`                      | session         | commit, push, PR, once the gates pass (skipped when `gates.md` passed on this tree)          | the commit message                   |
-| Inspect     | `/inspect [PR] [lenses]`        | session         | `review.md`: `Mewtwo` findings, PR-thread verdicts, `reviewed_sha`                           | publishing, replies, resolutions     |
+| Phase       | Command                         | Model           | Writes                                                                                       | Stops for you                            |
+| ----------- | ------------------------------- | --------------- | -------------------------------------------------------------------------------------------- | ---------------------------------------- |
+| Investigate | `/investigate <key\|url\|text>` | Opus · high     | `ticket.md`: why, what, acceptance criteria, scope, how to drive it                          | approve the ticket; publish it           |
+| Plan        | `/plan [slug\|key]`             | Opus · high     | `plan.md`: decisions, design, work units, test plan, verify environment, security surface    | approve the plan; its verify environment |
+| Implement   | `/implement`                    | Sonnet · medium | code and unit tests; ticks units, logs deviations; gate runs in `gates.md`; `Machop` units   | a decision or criterion would change     |
+| Verify      | `/verify [local\|env URL]`      | session         | `verify.md` + `bruno/`: scenarios, PASS / FAIL / NOT VERIFIED per criterion; web via `Ditto` | a missing environment fact; sign-in      |
+| Publish     | `/publish`                      | session         | commit, push, PR, once the gates pass (skipped when `gates.md` passed on this tree)          | the commit message                       |
+| Inspect     | `/inspect [PR] [lenses]`        | session         | `review.md`: `Mewtwo` findings, PR-thread verdicts, `reviewed_sha`                           | publishing, replies, resolutions         |
 
 Skip `/investigate` when the tracker ticket already holds the why, the what and the criteria:
 `/plan <key>` saves it as `ticket.md` and plans from it.
@@ -84,6 +84,9 @@ W=~/.agents/work/$(basename "$(git rev-parse --path-format=absolute --git-common
 - `gates.md`: one line per gate run (working tree id, PASS or FAIL, date, commands);
   `/publish` skips the gates when the last line passed on the current tree.
 - `verify.md` + `bruno/`: scenarios and dated runs; the API collection reruns with one `bru run`.
+- `environment.md`, in the work root rather than a slug's folder: how to start and sign in to each
+  target, once for the whole repo. `/plan` and `/verify` read it and save new answers there, so
+  `/verify` asks only for what is missing. It names where a secret lives, never the secret.
 - `review.md` + `review.diff`: `reviewed_sha` and the lenses applied, findings with status, thread verdicts.
 
 The slug is the Jira key, `gh-<n>`, or a kebab-case title, and each command ends by naming the
