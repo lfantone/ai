@@ -2,14 +2,16 @@
 
 ## Pipeline
 
-- Pipeline: `/investigate` (po) → `/plan` (lead) → `/implement` (dev) → `/verify` (verifier,
-  FAIL → `/implement` → again) → `/inspect` (reviewer, request-changes or approve-with-nits →
-  `/implement` → again). Nits still open after the last round don't block the change; the
-  conductor settles the reviewer's verdict to `CLEAN` so a rerun doesn't reopen them.
-- A fix made in one check after the other passed undoes that pass and sends the change through it
-  again: review fixes are verified again (so `/publish` finds a current `verify.md`), and verify
-  fixes after that are reviewed again. Each undo is a cycle; after `--rounds` of them the run ends
-  exhausted, and nits in the last one are accepted, since their fix couldn't be checked again.
+- Pipeline: `/investigate` (po) → `/plan` (lead) → `/implement` (dev) → `/inspect` (reviewer,
+  request-changes or approve-with-nits → `/implement` → again) → `/verify` (verifier, FAIL →
+  `/implement` → again). Verify is the slow check, so it runs once, after the review rounds; a
+  review that never settles ends the run without it. Nits still open after the last round don't
+  block the change; the conductor settles the reviewer's verdict to `CLEAN` so a rerun doesn't
+  reopen them.
+- A fix for a verify failure is verified, then reviewed. Nits found there are accepted; a must-fix
+  is fixed, reviewed, and verified again (so `/publish` always finds a current `verify.md`). Each
+  time one check's fixes undo the other's pass is a cycle; after `--rounds` of them the run ends
+  exhausted.
 - Before each command a role gets a one-line brief: its role, the slug, and, when the command
   is completely done, one line in `<work dir>/swarm/<role>.done`: a verdict word (`DONE`,
   `PASS`/`FAIL`/`BLOCKED`, `CLEAN`/`NITS`/`CHANGES`, or `STOPPED`), then a short reason. The conductor
@@ -23,7 +25,7 @@
   `ticket.md`) answers `SPLIT` and lists them in `swarm/subtasks.json` with their dependencies.
   The lead then plans every sub-issue up front (approved plans are skipped). Each sub-issue runs
   in a lane: a git worktree at `<repo>.swarm/<slug>` on branch `swarm/<slug>`, with its own
-  `dev`, `verifier`, and `reviewer` tabs (`dev <slug>`), until verify and review both pass.
+  `dev`, `verifier`, and `reviewer` tabs (`dev <slug>`), until review and verify both pass.
   Independent lanes run side by side, `--parallel` at once (3). A lane that needs another starts
   once that one is published (`/publish`), on its branch; a failed lane skips its dependents.
 - It stops at the first `BLOCKED` or `STOPPED`, or after the last round, and prints the
@@ -59,8 +61,8 @@ in `swarm/<role>.tree`, only when the code didn't change while the role worked.
 - A split run with `--from implement` or later goes straight to the lanes: approved sub-issue
   plans and published sub-issues are skipped. Each other lane resumes from its verdict files and
   the last fix (`dev.done`): at implement for new work (a plan approved after the fix) or findings
-  or nits newer than it; at inspect after a fix for review findings; at whichever of verify and
-  review hasn't passed since the fix (a pass against another `--verify` target doesn't count); or
+  or nits newer than it; at verify after a fix for a verify failure; at inspect, then verify, for
+  whichever hasn't passed since the fix (a pass against another `--verify` target doesn't count); or
   straight to publish when both have. A lane whose worktree is gone, or any lane of a run started
   at plan or earlier, starts at implement.
 - A stopped lane resumes with its parent run: `swarm <parent> --from implement`.

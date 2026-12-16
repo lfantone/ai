@@ -3,7 +3,7 @@
  * @file Conducts one ticket through the workflow commands, one agent session per role, each in
  * its own herdr tab:
  *
- *   investigate → plan → implement → verify ⇄ implement → inspect ⇄ implement → (you: /publish)
+ *   investigate → plan → implement → inspect ⇄ implement → verify ⇄ implement → (you: /publish)
  *
  * Usage: `node swarm.ts <slug> [ticket] [--kind claude|opencode] [--from <phase>] [--rounds <n>]
  * [--verify <target>]`, inside herdr, from the repository's checkout.
@@ -44,7 +44,7 @@ import {
 
 const execFileAsync = promisify(execFile);
 
-export const PHASES = ["investigate", "plan", "implement", "verify", "inspect"] as const;
+export const PHASES = ["investigate", "plan", "implement", "inspect", "verify"] as const;
 
 export type Phase = (typeof PHASES)[number];
 export type Role = "po" | "lead" | "dev" | "verifier" | "reviewer";
@@ -368,8 +368,8 @@ export const STAGES: Record<Phase, Stage> = {
   investigate: { role: "po", pass: "DONE" },
   plan: { role: "lead", pass: "DONE", split: "SPLIT" },
   implement: { role: "dev", pass: "DONE" },
-  verify: { role: "verifier", pass: "PASS", retry: "FAIL" },
   inspect: { role: "reviewer", pass: "CLEAN", retry: "CHANGES", polish: "NITS" },
+  verify: { role: "verifier", pass: "PASS", retry: "FAIL" },
 };
 
 export const USAGE = [
@@ -773,8 +773,8 @@ interface PhaseResult {
 /**
  * Runs one phase. A phase with a retry verdict loops: on a retry the developer fixes it and the
  * phase runs again, up to `rounds` times. Nits loop the same way, but nits left after the last
- * round pass, as do any nits when `acceptNits` (a fix could no longer be checked again); the
- * role's verdict is then settled to the pass so a rerun does not reopen them.
+ * round pass, as do any nits when `acceptNits` (their fix would cost another verify); the role's
+ * verdict is then settled to the pass so a rerun does not reopen them.
  */
 async function runPhase(
   phase: Phase,
@@ -793,8 +793,9 @@ async function runPhase(
   if (result.verdict !== retry && !nits)
     return { outcome: endAt(statusOf(result), phase, result), fixes };
   if (nits && (round === options.rounds || acceptNits)) {
-    conductor.log(`${phase}: nits left after the last round; they do not block the change`);
-    await conductor.settle?.(role, `${pass} nits accepted after the last round: ${result.reason}`);
+    const why = acceptNits ? "the change is already verified" : "that was the last round";
+    conductor.log(`${phase}: nits accepted, ${why}`);
+    await conductor.settle?.(role, `${pass} nits accepted, ${why}: ${result.reason}`);
     return { outcome: null, fixes };
   }
   if (round === options.rounds) return { outcome: endAt("exhausted", phase, result), fixes };
@@ -805,7 +806,7 @@ async function runPhase(
 }
 
 /** The phases that check a change; each one's fixes can invalidate the other's pass. */
-const CHECKS = ["verify", "inspect"] as const satisfies readonly Phase[];
+const CHECKS = ["inspect", "verify"] as const satisfies readonly Phase[];
 
 export type Check = (typeof CHECKS)[number];
 
@@ -815,10 +816,11 @@ function otherCheck(check: Check): Check {
 }
 
 /**
- * Runs the checks until both passed with no change after either: a fix made in one after the other
- * passed undoes that pass and sends the change back through it, so review fixes are verified and
- * verify fixes reviewed. Each such undo is a cycle; after `rounds` of them the run ends exhausted,
- * and in the last one nits are accepted rather than fixed, since the fix could not be checked.
+ * Runs the checks until both passed with no change after either. Review settles first, so the slow
+ * verify runs once, on the reviewed code. A fix made in one after the other passed undoes that pass
+ * and sends the change back through it: a verify fix is reviewed, and only a must-fix found there
+ * costs another verify, since nits on verified code are accepted. Each such undo is a cycle; after
+ * `rounds` of them the run ends exhausted.
  */
 async function runChecks(
   check: Check,
@@ -829,8 +831,7 @@ async function runChecks(
 ): Promise<Outcome | null> {
   const other = otherCheck(check);
   const otherPassed = passed.includes(other);
-  const lastCycle = otherPassed && cycle >= options.rounds;
-  const { outcome, fixes } = await runPhase(check, options, conductor, 1, lastCycle);
+  const { outcome, fixes } = await runPhase(check, options, conductor, 1, otherPassed);
   if (outcome) return outcome;
   if (otherPassed && !fixes) return null;
   const undone = otherPassed && fixes > 0;
@@ -885,10 +886,10 @@ export interface PhaseRecord {
 }
 
 /** The last record of each phase a lane's resume depends on: its plan, then its three loops. */
-export type LaneRecords = Partial<Record<"plan" | "implement" | "verify" | "inspect", PhaseRecord>>;
+export type LaneRecords = Partial<Record<"plan" | "implement" | "inspect" | "verify", PhaseRecord>>;
 
 /** The phases whose records decide where a lane resumes. */
-export const LANE_RECORDS = ["plan", "implement", "verify", "inspect"] as const;
+export const LANE_RECORDS = ["plan", "implement", "inspect", "verify"] as const;
 
 /** Tells whether a review verdict sends the change back to the developer: findings or nits. */
 function hasReviewFindings(verdict: string): boolean {
@@ -948,10 +949,21 @@ export function checksPassedSinceFix(
 }
 
 /**
- * Where a rerun picks a lane up, following the pipeline: implement, then verify and review until
+ * Tells whether the last `fix` was for a verify failure in reviewed code: the failure is newer than
+ * the review, or its verdict is gone (a verify under way removes it) and the review was clean.
+ */
+function fixedFailure({ verify, inspect }: LaneRecords, fix: PhaseRecord): boolean {
+  if (!inspect || inspect.at > fix.at) return false;
+  if (!verify) return inspect.verdict === STAGES.inspect.pass;
+  return verify.verdict === STAGES.verify.retry && verify.at > inspect.at;
+}
+
+/**
+ * Where a rerun picks a lane up, following the pipeline: implement, then review and verify until
  * both passed after the last fix. A plan approved after the last fix means new work, and findings
- * newer than it wait for the developer, so both go to implement; a fix for review findings is
- * reviewed first, as the review loop would; any other check owed runs. `publish` when none is.
+ * newer than it wait for the developer, so both go to implement; a fix for a failure in reviewed
+ * code is verified first, as the verify loop would; otherwise review comes first. `publish` when
+ * neither is owed.
  * With the current `tree`, a check given on another tree (edited by hand since) is owed again.
  */
 export function resumePhase(
@@ -969,9 +981,7 @@ export function resumePhase(
   if (verified && reviewed) return "publish";
   if (verified) return "inspect";
   if (reviewed) return "verify";
-  const fixedReview =
-    inspect !== undefined && hasReviewFindings(inspect.verdict) && inspect.at > (verify?.at ?? 0);
-  return fixedReview ? "inspect" : "verify";
+  return fixedFailure(records, implement) ? "verify" : "inspect";
 }
 
 /** The last verdict of each phase's role in a slug's swarm dir, with its time, command, and tree. */
@@ -1018,7 +1028,7 @@ export const PUBLISH_VERDICTS: Record<string, string> = {
 export const PUBLISHED = "PUBLISHED";
 
 /**
- * Publishes a verified and reviewed change: sends `/publish <slug>` to the developer, who commits,
+ * Publishes a reviewed and verified change: sends `/publish <slug>` to the developer, who commits,
  * pushes, and opens the PR. Only for a run started with `--publish`, which is the user's yes.
  */
 export async function publishChange(conductor: Conductor, slug: string): Promise<Outcome> {
@@ -1055,7 +1065,7 @@ export function summary(
     return `publish stopped with ${said}. See the dev tab, then run /publish ${slug} there.`;
   switch (outcome.status) {
     case "ready":
-      return `${slug} is verified and reviewed: run /publish ${slug} in the dev tab.`;
+      return `${slug} is reviewed and verified: run /publish ${slug} in the dev tab.`;
     case "blocked":
       return `${outcome.phase} is ${said}. Fix the environment in the verifier tab, then: ${resume}`;
     case "exhausted":
@@ -1842,7 +1852,7 @@ export function createLanes(context: SplitContext): Lanes {
       });
       const lane = laneOptions(subtask.slug);
       if (from === "publish")
-        conductor.log(`${subtask.slug}: verified and reviewed in an earlier run`);
+        conductor.log(`${subtask.slug}: reviewed and verified in an earlier run`);
       if (from !== "implement" && from !== "publish")
         conductor.log(`${subtask.slug}: resuming at ${from}`);
       const reviewed =
@@ -1878,7 +1888,7 @@ export function splitSummary(
     if (outcome.verdict === PUBLISHED)
       return `${slug}: published (${outcome.reason || "see its dev tab"})`;
     if (outcome.status === "ready")
-      return `${slug}: verified and reviewed, run /publish ${slug} in its dev tab`;
+      return `${slug}: reviewed and verified, run /publish ${slug} in its dev tab`;
     return `${slug}: ${summary(outcome, slug, laneResume(options))}`;
   });
 }
