@@ -288,6 +288,30 @@ test("runPipeline: a must-fix found in a verify fix is fixed and verified again"
   ]);
 });
 
+test("runPipeline: nits left after a must-fix in a verify fix are fixed, since verify is owed anyway", async () => {
+  // Arrange
+  const { verify, inspect } = STAGES;
+  const { conductor, steps, settled } = scriptedConductor({
+    [inspect.role]: [inspect.pass, `${inspect.retry} a`, `${inspect.polish} b`, inspect.pass],
+    [verify.role]: [`${verify.retry} V1`, verify.pass, verify.pass],
+  });
+
+  // Act
+  const outcome = await runPipeline({ ...OPTIONS, from: "inspect" }, conductor);
+
+  // Assert
+  assert.equal(outcome.status, "ready");
+  assert.deepEqual(settled, []);
+  assert.deepEqual(steps.slice(-6), [
+    stepOf("inspect"),
+    stepOf("implement"),
+    stepOf("inspect"),
+    stepOf("implement"),
+    stepOf("inspect"),
+    stepOf("verify"),
+  ]);
+});
+
 test("runPipeline: nits found in a verify fix are accepted, since fixing them would cost another verify", async () => {
   // Arrange — review passes, a verify fix undoes it, then review finds only nits, rounds to spare.
   const { verify, inspect } = STAGES;
@@ -429,7 +453,7 @@ test("parseArgs: turns the command line into options, with defaults", () => {
       kind: "claude",
       from: "investigate",
       rounds: 3,
-      verify: "local",
+      verify: null,
       models: ROLE_MODELS,
       parallel: 3,
       publish: false,
@@ -441,7 +465,7 @@ test("parseArgs: turns the command line into options, with defaults", () => {
       kind: "claude",
       from: "investigate",
       rounds: 2,
-      verify: "local",
+      verify: null,
       models: ROLE_MODELS,
       parallel: 3,
       publish: false,
@@ -460,6 +484,17 @@ test("parseArgs: turns the command line into options, with defaults", () => {
       agents: {},
     },
   ]);
+});
+
+test("commandFor: without a target, verify is sent only the slug, so the plan's target applies", () => {
+  // Arrange
+  const options = parseArgs(["logout"]);
+
+  // Act
+  const command = commandFor("verify", options);
+
+  // Assert
+  assert.equal(command, "/verify logout");
 });
 
 test("parseArgs: rejects a missing or invalid slug, unknown options, and out-of-range values", () => {
@@ -1282,6 +1317,19 @@ test("resumePhase: a lane resumes where the pipeline left it, in the pipeline's 
       { implement: at(implement.pass, 4), inspect: at(inspect.pass, 2) },
     ],
     [
+      "a verify failure, then a new plan implemented",
+      {
+        inspect: at(inspect.pass, 2),
+        verify: at(verify.retry!, 3),
+        plan: at("DONE", 4),
+        implement: at(implement.pass, 5),
+      },
+    ],
+    [
+      "a clean review, then a new plan implemented",
+      { inspect: at(inspect.pass, 2), plan: at("DONE", 4), implement: at(implement.pass, 5) },
+    ],
+    [
       "a verify failure, then review findings fixed",
       {
         implement: at(implement.pass, 5),
@@ -1399,6 +1447,8 @@ test("resumePhase: a lane resumes where the pipeline left it, in the pipeline's 
     ["reviewed, then verify blocked", "verify"],
     ["reviewed, then a verify failure fixed", "verify"],
     ["reviewed, a verify failure fixed, verify under way", "verify"],
+    ["a verify failure, then a new plan implemented", "inspect"],
+    ["a clean review, then a new plan implemented", "inspect"],
     ["a verify failure, then review findings fixed", "inspect"],
     ["review findings fixed, never verified", "inspect"],
     ["verified", "inspect"],
@@ -1737,6 +1787,91 @@ test("lanes: a lane starts over at implement when its worktree is gone or the ru
     ),
     ["/implement issue-200", "/implement issue-200"],
   );
+});
+
+/**
+ * Two lanes reviewed in an earlier run, on a fake herdr whose roles take a moment to pass, with the
+ * most verifiers it saw at work at once. `busy` names agents still on the last run's command.
+ */
+function twoVerifyingLanes({ busy = [] as string[] } = {}) {
+  const slugs = ["issue-200", "issue-201"];
+  const { files } = timedFiles(
+    slugs.flatMap((slug): [string, string, number][] => [
+      [`/w/${slug}/swarm/dev.done`, "DONE", 1],
+      [`/w/${slug}/swarm/reviewer.done`, "CLEAN", 2],
+      [`/w/${slug}/swarm/reviewer.tree`, TREE, 2],
+      [`/w/${slug}/swarm/verifier.sent`, `/verify local ${slug}`, 3],
+    ]),
+  );
+  const base = fakeHerdr({ agents: busy.map((name) => ({ name })), status: "working" });
+  const atWork = new Set<string>();
+  const peak = { verifiers: 0 };
+  const logs: string[] = [];
+
+  async function herdr<T>(args: string[]): Promise<T> {
+    const [, verb, name = ""] = args;
+    const slug = slugs.find((candidate) => name === agentName(candidate, "verifier"));
+    if (verb === "wait" && slug && args.length === 3) {
+      atWork.add(slug);
+      peak.verifiers = Math.max(peak.verifiers, atWork.size);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      atWork.delete(slug);
+      await files.write(`/w/${slug}/swarm/verifier.done`, "PASS");
+    }
+    return base.deps.herdr<T>(args);
+  }
+
+  const lanes = createLanes({
+    options: { ...OPTIONS, slug: "issue-197", from: "implement" },
+    repo: "/repo",
+    workDir: "/w",
+    env: {},
+    umbrella: {
+      async step() {
+        return { verdict: "DONE", reason: "" };
+      },
+      log(message) {
+        logs.push(message);
+      },
+      async notify() {},
+    },
+    deps: { ...base.deps, herdr, files },
+    async git(_cwd, ...args) {
+      if (args.join(" ").startsWith("worktree list"))
+        return slugs.map((slug) => `worktree /repo.swarm/${slug}`).join("\n\n");
+      return "";
+    },
+  });
+  return { lanes, slugs, peak, logs, calls: base.calls };
+}
+
+test("lanes: verify one at a time, since they share a browser", async () => {
+  // Arrange
+  const { lanes, slugs, peak, logs } = twoVerifyingLanes();
+
+  // Act
+  const outcomes = await Promise.all(slugs.map((slug) => lanes.run({ slug, after: [] }, null)));
+
+  // Assert
+  assert.deepEqual(
+    outcomes.map(({ status }) => status),
+    ["ready", "ready"],
+  );
+  assert.equal(peak.verifiers, 1);
+  assert.ok(logs.some((line) => line.includes("issue-201") && line.includes("issue-200")));
+});
+
+test("lanes: a verifier still busy from the last run is not sent its command again, and the next lane waits for it", async () => {
+  // Arrange
+  const verifier = agentName("issue-200", "verifier");
+  const { lanes, slugs, peak, calls } = twoVerifyingLanes({ busy: [verifier] });
+
+  // Act
+  await Promise.all(slugs.map((slug) => lanes.run({ slug, after: [] }, null)));
+
+  // Assert
+  assert.deepEqual(promptsTo(calls, verifier), []);
+  assert.equal(peak.verifiers, 1);
 });
 
 test("lanes: a role a resumed lane starts is sent its command, even with the last run's record", async () => {
@@ -2178,9 +2313,11 @@ test("checksPassedSinceFix: lists verify and review only when they passed after 
 
   // Act
   const passed = cases.map((records) => checksPassedSinceFix(records, VERIFY));
+  const withoutTarget = cases.map((records) => checksPassedSinceFix(records, undefined));
 
   // Assert
   assert.deepEqual(passed, [["verify", "inspect"], ["inspect"], [], []]);
+  assert.deepEqual(withoutTarget, [["verify", "inspect"], ["inspect"], [], ["verify"]]);
 });
 
 test("parseArgs: --agent accepts a plugin's namespaced agent", () => {

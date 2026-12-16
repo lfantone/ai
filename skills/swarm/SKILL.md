@@ -9,7 +9,7 @@ compatibility: Requires herdr (run inside a herdr pane), Claude Code or OpenCode
 `scripts/swarm.ts` (next to this file) conducts the pipeline; you only start it. Arguments:
 `<slug> [ticket] [--kind claude|opencode] [--from investigate|plan|implement|inspect|verify] [--rounds <n>] [--verify <target>] [--model <role>=<model>]... [--effort <role>=<level>]... [--parallel <n>] [--publish] [--agent <role>=<agent>]...`.
 The ticket defaults to the slug (a Jira key); `--kind` defaults to `claude` (pass `opencode`
-when the user runs OpenCode), `--verify` to `local`, `--rounds` to 3.
+when the user runs OpenCode), `--verify` to the plan's target, `--rounds` to 3.
 Pass `--publish` only when the user asks the swarm to publish: it is their yes for the run's
 commits, pushes, and PRs, and the conductor then sends `/publish` to the dev tab itself.
 
