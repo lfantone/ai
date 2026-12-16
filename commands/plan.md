@@ -24,40 +24,41 @@ or ask for its text if that fails, and save it as `ticket.md` — `Status: appro
 
 - Read the guidance for each path the change touches — the nearest `AGENTS.md`, plus any
   `.github/instructions/*.instructions.md` whose `applyTo` matches — then the ticket and the
-  code; sweep wide areas with Explore, keeping only its conclusions.
-- Find the prior art to mirror and the tests covering it.
+  code; sweep wide areas with Explore.
+- Find the prior art to mirror and its tests.
 - Map the security surface: entry points and their authz checks, sensitive data, and the safe
-  paths new code must use (validation, parameterised queries, redaction).
+  paths to use (validation, parameterised queries, redaction).
 
 ## 2. Decide
 
-Settle every real decision (architecture, data model, contracts, error handling, migrations,
-flags) with its reason. When contested, give 2–3 options with trade-offs and a recommendation.
+Settle every decision (architecture, data model, contracts, errors, migrations, flags) with its
+reason. When contested, give 2–3 options and a recommendation.
 
-Never assume. Anything the ticket or the repo leaves unclear, contradicts, or may mislead (a
-missing or ambiguous criterion, role, value, or contract) is a question. Rate your confidence:
-**high** when every decision rests on the ticket, the code, or the user's word; **low** when
-any rests on a guess. When low, ask one round of questions in one bundle (only those whose
-answers change the plan, each with your default) and wait. Record each answer as a decision,
-and a settled criterion in `ticket.md`. Still low after it: say why and offer `/investigate`.
+Never assume. Anything the ticket or the repo leaves unclear or contradicts (a criterion, role,
+value, or contract) is a question. Rate your confidence: **high** when every decision rests on
+the ticket, the code, or the user's word, else **low**. When low, ask one
+round of questions (only what changes the plan, each with your default) and wait. Record each
+answer as a decision, and a settled criterion in `ticket.md`. Still low: say why and offer
+`/investigate`.
 
 ## 3. Plan — HARD STOP
 
 Write `plan.md` — `Status: draft`, then:
 
 - **Approach** — 2–4 sentences
-- **Decisions** — D1…: the choice, why, and each rejected option in one line
+- **Decisions** — D1…: the choice, why, rejected options
 - **Design** — components, data flow, signatures, data model, config
-- **Units** — U1…: goal · owned files · prior art (`file:symbol`) · tests · executor ·
-  depends on
+- **Units** — U1…: goal · owned files · prior art (`file:symbol`) · tests · executor · depends on
 - **Test plan** — each AC → unit, integration, or verify (web, api, cli)
+- **Verify environment** — target, how to start each service, accounts, data, mutating yes/no
 - **Security surface** — or `none` with the reason
 - **Risks and rollout**
 
-Size each unit so a mid-tier model finishes it without a design choice. Executor: `Machop`
-(cheaper) for mechanical sweeps that mirror a pattern, `main` for the rest; parallel `Machop`
-units own disjoint files.
+Size units so a mid-tier model needs no design choice. Executor: `Machop` for mechanical
+sweeps, `main` for the rest; parallel `Machop` units share no files.
 
-Present the plan with its confidence; on explicit approval, set `Status: approved`.
+Fill **Verify environment** from `environment.md` in the work root and `AGENTS.md`; ask what
+they lack now, and save it there for the next ticket (never a secret). Present the plan with
+its confidence; on explicit approval, set `Status: approved`.
 
 Next: `/implement <slug>` in a fresh session.

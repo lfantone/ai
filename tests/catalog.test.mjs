@@ -1173,6 +1173,11 @@ test("commands and the reviewer retain their explicit safety gates", () => {
           pattern: /- \*\*Security surface\*\* —/,
         },
         {
+          name: "the verify environment is settled with the plan",
+          pattern:
+            /- \*\*Verify environment\*\* —[\s\S]*`environment\.md`[\s\S]*ask\s+what\s+they\s+lack\s+now/,
+        },
+        {
           name: "gaps in the ticket or the repo become questions",
           pattern: /Never assume\./,
         },
@@ -1218,12 +1223,31 @@ test("commands and the reviewer retain their explicit safety gates", () => {
       file: "commands/verify.md",
       requirements: [
         {
-          name: "environment is confirmed",
-          pattern: /Environment — HARD STOP/,
+          name: "a settled environment is never asked about again",
+          pattern:
+            /\*\*Verify environment\*\*,\s+then\s+`environment\.md`[\s\S]*Never\s+ask\s+what\s+they\s+settle/,
+        },
+        {
+          name: "a missing environment fact stops for the user",
+          pattern: /HARD STOP\s+only\s+for\s+a\s+missing\s+fact/,
+        },
+        {
+          name: "mutating a shared environment needs a yes for the ticket",
+          pattern:
+            /mutating\s+scenarios\s+there\s+need\s+a\s+yes\s+for\s+this\s+ticket/,
+        },
+        {
+          name: "the user signs in unless the environment lets the verifier",
+          pattern:
+            /sign\s+in\s+as\s+the\s+named\s+one\s+if\s+`environment\.md`\s+lets\s+you,\s+else\s+ask/,
+        },
+        {
+          name: "a saved environment holds no secret",
+          pattern: /never\s+the\s+secret/,
         },
         {
           name: "shared environments are not disposable",
-          pattern: /Never assume a shared environment is disposable/,
+          pattern: /Never\s+assume\s+a\s+shared\s+environment\s+is\s+disposable/,
         },
         { name: "verification fixes nothing", pattern: /Fix nothing here/ },
         { name: "ticket posts need a yes", pattern: /only on an explicit yes/ },

@@ -17,7 +17,8 @@
   `PASS`/`FAIL`/`BLOCKED`, `CLEAN`/`NITS`/`CHANGES`, or `STOPPED`), then a short reason. The conductor
   decides on the word only; the reason goes to its log and its final notification.
 - A role that settles without that file is waiting for the user: the commands' HARD STOPs
-  (ticket and plan approval, the verify environment) and permission prompts land there.
+  (ticket approval; plan approval, which also settles the verify environment; a sign-in, or an
+  environment fact still missing at verify) and permission prompts land there.
 - Every role but the verifier starts a new session before each command (`/clear` in Claude
   Code, `/new` in OpenCode); the verifier keeps its session so round 1's environment and
   scenarios carry over.
