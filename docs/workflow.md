@@ -31,8 +31,9 @@ delta, replying to and resolving threads on a yes. Merging stays yours.
 In [herdr](https://herdr.dev), `/swarm <slug> [ticket]` runs the phases for you: a `<repository> | <slug>`
 workspace gets one tab per role (`po`, `lead`, `dev`, `verifier`, `reviewer`), each a Claude Code
 session, or OpenCode with `--kind opencode`. A conductor pane (`skills/swarm/scripts/swarm.ts`)
-sends each command, loops verify failures and review findings back to `dev` (3 rounds by
-default), and stops before `/publish`. The HARD STOPs still wait for you: a herdr notification
+sends each command, loops review findings and then verify failures back to `dev` (3 rounds by
+default), and stops before `/publish`. It reviews before it verifies, so the slow check runs once,
+on reviewed code. The HARD STOPs still wait for you: a herdr notification
 names the tab to answer in. Resume with `--from <phase>`; without `/swarm`, run
 `node <skills dir>/swarm/scripts/swarm.ts <slug>` in a herdr pane. When the lead splits a ticket into
 sub-issues, each runs in its own git worktree and tabs, independent ones in parallel; one that

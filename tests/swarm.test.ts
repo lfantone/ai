@@ -229,8 +229,67 @@ test("runPipeline: a review fix is verified again, within --rounds cycles of one
   assert.equal(exhausted.phase, "inspect");
 });
 
-test("runPipeline: nits in the last cycle are accepted, since their fix could not be checked again", async () => {
-  // Arrange — review passes, a verify fix undoes it (cycle 2 of 2), then review finds only nits.
+test("runPipeline: verify runs once, after every review round", async () => {
+  // Arrange
+  const { inspect } = STAGES;
+  const { conductor, steps } = scriptedConductor({
+    [inspect.role]: [`${inspect.retry} must-fix`, `${inspect.polish} a nit`, inspect.pass],
+  });
+
+  // Act
+  const outcome = await runPipeline({ ...OPTIONS, from: "implement" }, conductor);
+
+  // Assert
+  assert.equal(outcome.status, "ready");
+  assert.deepEqual(steps, [
+    stepOf("implement"),
+    stepOf("inspect"),
+    stepOf("implement"),
+    stepOf("inspect"),
+    stepOf("implement"),
+    stepOf("inspect"),
+    stepOf("verify"),
+  ]);
+});
+
+test("runPipeline: a review that never settles ends the run without verifying", async () => {
+  // Arrange
+  const { inspect } = STAGES;
+  const { conductor, steps } = scriptedConductor({
+    [inspect.role]: [`${inspect.retry} one`, `${inspect.retry} two`],
+  });
+
+  // Act
+  const outcome = await runPipeline({ ...OPTIONS, from: "implement", rounds: 2 }, conductor);
+
+  // Assert
+  assert.deepEqual([outcome.status, outcome.phase], ["exhausted", "inspect"]);
+  assert.ok(!steps.some(([role]) => role === STAGES.verify.role));
+});
+
+test("runPipeline: a must-fix found in a verify fix is fixed and verified again", async () => {
+  // Arrange
+  const { verify, inspect } = STAGES;
+  const { conductor, steps } = scriptedConductor({
+    [inspect.role]: [inspect.pass, `${inspect.retry} must-fix`, inspect.pass],
+    [verify.role]: [`${verify.retry} V1`, verify.pass, verify.pass],
+  });
+
+  // Act
+  const outcome = await runPipeline({ ...OPTIONS, from: "inspect" }, conductor);
+
+  // Assert
+  assert.equal(outcome.status, "ready");
+  assert.deepEqual(steps.slice(-4), [
+    stepOf("inspect"),
+    stepOf("implement"),
+    stepOf("inspect"),
+    stepOf("verify"),
+  ]);
+});
+
+test("runPipeline: nits found in a verify fix are accepted, since fixing them would cost another verify", async () => {
+  // Arrange — review passes, a verify fix undoes it, then review finds only nits, rounds to spare.
   const { verify, inspect } = STAGES;
   const { conductor, steps, settled } = scriptedConductor({
     [inspect.role]: [inspect.pass, `${inspect.polish} rename a variable`],
@@ -238,7 +297,7 @@ test("runPipeline: nits in the last cycle are accepted, since their fix could no
   });
 
   // Act
-  const outcome = await runPipeline({ ...OPTIONS, from: "inspect", rounds: 2 }, conductor);
+  const outcome = await runPipeline({ ...OPTIONS, from: "inspect" }, conductor);
 
   // Assert
   assert.equal(outcome.status, "ready");
@@ -346,8 +405,8 @@ test("commandFor: the ticket, slug, and verify target reach the commands", () =>
     "/investigate add a logout button",
     "/plan logout",
     "/implement logout",
-    "/verify env https://staging.example.com logout",
     "/inspect",
+    "/verify env https://staging.example.com logout",
   ]);
 });
 
@@ -1202,6 +1261,38 @@ test("resumePhase: a lane resumes where the pipeline left it, in the pipeline's 
     ["verify failed", { implement: at(implement.pass, 1), verify: at(verify.retry!, 2) }],
     ["verify fixed", { implement: at(implement.pass, 3), verify: at(verify.retry!, 2) }],
     ["verify blocked", { implement: at(implement.pass, 1), verify: at("BLOCKED", 2) }],
+    [
+      "reviewed, then verify blocked",
+      {
+        implement: at(implement.pass, 1),
+        inspect: at(inspect.pass, 2),
+        verify: at("BLOCKED", 3),
+      },
+    ],
+    [
+      "reviewed, then a verify failure fixed",
+      {
+        implement: at(implement.pass, 4),
+        inspect: at(inspect.pass, 2),
+        verify: at(verify.retry!, 3),
+      },
+    ],
+    [
+      "reviewed, a verify failure fixed, verify under way",
+      { implement: at(implement.pass, 4), inspect: at(inspect.pass, 2) },
+    ],
+    [
+      "a verify failure, then review findings fixed",
+      {
+        implement: at(implement.pass, 5),
+        verify: at(verify.retry!, 2),
+        inspect: at(inspect.retry!, 4),
+      },
+    ],
+    [
+      "review findings fixed, never verified",
+      { implement: at(implement.pass, 4), inspect: at(inspect.retry!, 2) },
+    ],
     ["verified", { implement: at(implement.pass, 1), verify: at(verify.pass, 2) }],
     [
       "review findings",
@@ -1301,10 +1392,15 @@ test("resumePhase: a lane resumes where the pipeline left it, in the pipeline's 
   assert.deepEqual(phases, [
     ["nothing yet", "implement"],
     ["implement stopped", "implement"],
-    ["implemented", "verify"],
+    ["implemented", "inspect"],
     ["verify failed", "implement"],
-    ["verify fixed", "verify"],
-    ["verify blocked", "verify"],
+    ["verify fixed", "inspect"],
+    ["verify blocked", "inspect"],
+    ["reviewed, then verify blocked", "verify"],
+    ["reviewed, then a verify failure fixed", "verify"],
+    ["reviewed, a verify failure fixed, verify under way", "verify"],
+    ["a verify failure, then review findings fixed", "inspect"],
+    ["review findings fixed, never verified", "inspect"],
     ["verified", "inspect"],
     ["review findings", "implement"],
     ["review findings fixed", "inspect"],
@@ -1314,7 +1410,7 @@ test("resumePhase: a lane resumes where the pipeline left it, in the pipeline's 
     ["verified again after a review fix", "publish"],
     ["findings again after a review fix", "implement"],
     ["clean", "publish"],
-    ["implemented again after a clean review", "verify"],
+    ["implemented again after a clean review", "inspect"],
     ["plan approved again", "implement"],
     ["verified against another target", "verify"],
   ]);
@@ -1625,8 +1721,8 @@ test("lanes: a lane starts over at implement when its worktree is gone or the ru
   // Arrange
   const finish = [
     async (files: Deps["files"]) => files.write(`${LANE_DIR}/dev.done`, "DONE"),
-    async (files: Deps["files"]) => files.write(`${LANE_DIR}/verifier.done`, "PASS"),
     async (files: Deps["files"]) => files.write(`${LANE_DIR}/reviewer.done`, "CLEAN"),
+    async (files: Deps["files"]) => files.write(`${LANE_DIR}/verifier.done`, "PASS"),
   ];
   const noWorktree = laneHarness({ seed: FINISHED_LANE, worktree: false, onWait: finish });
   const replanned = laneHarness({ seed: FINISHED_LANE, from: "plan", onWait: finish });
@@ -1648,13 +1744,12 @@ test("lanes: a role a resumed lane starts is sent its command, even with the las
   const { lanes, herdr } = laneHarness({
     seed: [
       [`${LANE_DIR}/dev.done`, "DONE", 1],
-      [`${LANE_DIR}/verifier.sent`, LANE_VERIFY, 2],
+      [`${LANE_DIR}/reviewer.done`, "CLEAN", 2],
+      [`${LANE_DIR}/reviewer.tree`, TREE, 2],
+      [`${LANE_DIR}/verifier.sent`, LANE_VERIFY, 3],
     ],
     status: "working",
-    onWait: [
-      async (files) => files.write(`${LANE_DIR}/verifier.done`, "PASS"),
-      async (files) => files.write(`${LANE_DIR}/reviewer.done`, "CLEAN"),
-    ],
+    onWait: [async (files) => files.write(`${LANE_DIR}/verifier.done`, "PASS")],
   });
 
   // Act
@@ -1671,22 +1766,21 @@ test("lanes: a role of the last run still busy with the lane's command is waited
   const { lanes, herdr } = laneHarness({
     seed: [
       [`${LANE_DIR}/dev.done`, "DONE", 1],
-      [`${LANE_DIR}/verifier.sent`, LANE_VERIFY, 2],
+      [`${LANE_DIR}/reviewer.done`, "CLEAN", 2],
+      [`${LANE_DIR}/reviewer.tree`, TREE, 2],
+      [`${LANE_DIR}/verifier.sent`, LANE_VERIFY, 3],
     ],
     agents: [{ name: agentName("issue-200", "dev") }, { name: verifier }],
     status: "working",
-    onWait: [
-      async (files) => files.write(`${LANE_DIR}/verifier.done`, "PASS"),
-      async (files) => files.write(`${LANE_DIR}/reviewer.done`, "CLEAN"),
-    ],
+    onWait: [async (files) => files.write(`${LANE_DIR}/verifier.done`, "PASS")],
   });
 
   // Act
-  await lanes.run(SUB, null);
+  const outcome = await lanes.run(SUB, null);
 
   // Assert
   assert.deepEqual(promptsTo(herdr.calls, verifier), []);
-  assert.equal(promptsTo(herdr.calls, agentName("issue-200", "reviewer")).at(-1), "/inspect");
+  assert.equal(outcome.status, "ready");
 });
 
 test("parseArgs: --publish is off unless given", () => {
@@ -2069,7 +2163,7 @@ test("runPipeline: checks that passed since the last fix are skipped, but only w
   // Assert
   assert.deepEqual(fromInspect.steps, [stepOf("inspect"), stepOf("verify")]);
   assert.deepEqual(trusted.steps, [stepOf("inspect")]);
-  assert.deepEqual(fromImplement.steps, [stepOf("implement"), stepOf("verify"), stepOf("inspect")]);
+  assert.deepEqual(fromImplement.steps, [stepOf("implement"), stepOf("inspect"), stepOf("verify")]);
 });
 
 test("checksPassedSinceFix: lists verify and review only when they passed after the last fix", () => {
@@ -2279,11 +2373,12 @@ test("checksPassedSinceFix: a check given on another tree, edited by hand since,
   const resumed = [
     resumePhase(records("t1"), VERIFY, "t1"),
     resumePhase(records("t1"), VERIFY, "t2"),
+    resumePhase({ ...records("t1"), verify: undefined }, VERIFY, "t2"),
   ];
 
   // Assert
   assert.deepEqual(passed, [["verify", "inspect"], [], [], []]);
-  assert.deepEqual(resumed, ["publish", "verify"]);
+  assert.deepEqual(resumed, ["publish", "inspect", "inspect"]);
 });
 
 test("step: records the tree each verdict was given on", async () => {
@@ -2352,8 +2447,8 @@ test("lanes: a lane edited by hand since its checks passed is checked again befo
   const { lanes, herdr } = laneHarness({
     seed: stale,
     onWait: [
-      async (files) => files.write(`${LANE_DIR}/verifier.done`, "PASS"),
       async (files) => files.write(`${LANE_DIR}/reviewer.done`, "CLEAN"),
+      async (files) => files.write(`${LANE_DIR}/verifier.done`, "PASS"),
     ],
   });
 
