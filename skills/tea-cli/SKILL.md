@@ -9,10 +9,9 @@ description: Write or fix `tea` commands for Gitea older than 28 (e.g. 1.21), wi
 
 Check the server version first: `curl -s https://<host>/api/v1/version`.
 
-- **Older than 28 (e.g. 1.21):** this skill and `tea`. `gt` targets Gitea 28+: on 1.21 most
-  of it works, but not its Actions commands (run logs, reruns, workflows, runners), because
-  1.21's API has no Actions run endpoints. `tea actions runs` needs 1.26 too, so read Actions
-  logs in the web UI.
+- **Older than 28 (e.g. 1.21):** this skill and `tea`. `gt` targets Gitea 28+: on 1.21 its
+  Actions commands fail, since 1.21's API has no Actions
+  run endpoints, and `tea actions runs` needs 1.26. Read Actions logs in the web UI.
 - **Gitea 28+:** the official `gt` skill from `gitea/cli` (`skills/gt`; `gt skill install` in
   gt 2.1+).
 
@@ -41,11 +40,11 @@ tea api "$R/pulls?state=open&limit=50" | jq --arg b "$(git branch --show-current
 tea api "$R/pulls/<index>.diff"                                 # diff (TEXT)
 tea api "$R/contents/<path>?ref=<sha>" | jq -r '.content' | base64 -d   # file at commit
 
-# Threads: list reviews, then each review's comments; unresolved = resolver == null
+# Threads: list reviews, then each review's unresolved comments
 tea api "$R/pulls/<index>/reviews" | jq -r '.[].id'
 tea api "$R/pulls/<index>/reviews/<review_id>/comments" \
   | jq '[.[] | select(.resolver == null)
-         | {id, path, line: (.position // .original_position), user: .user.login, body, diff_hunk}]'
+         | {id, review: .pull_request_review_id, path, line: (.position // .original_position), user: .user.login, body, diff_hunk}]'
 ```
 
 ## Field gotchas
@@ -53,35 +52,10 @@ tea api "$R/pulls/<index>/reviews/<review_id>/comments" \
 - `position` / `original_position` are real file line numbers, not diff offsets.
 - `resolver` null ⇒ unresolved. File `.content` is always base64.
 
-## Posting a review with inline suggestions
+## Reviews and replies
 
-`tea comment` and `tea pr review` cannot attach line suggestions (`tea pr review` is
-interactive-only). Use the API:
-
-````bash
-tea api -X POST "repos/{owner}/{repo}/pulls/<index>/reviews" -d @- <<'JSON'
-{ "event": "COMMENT",
-  "commit_id": "<head sha>",
-  "body": "<overall summary>",
-  "comments": [
-    { "path": "<file>", "new_position": <new-file line>,
-      "body": "<comment text>\n\n```suggestion\n<replacement>\n```" }
-  ] }
-JSON
-````
-
-- `new_position` is the new-file line number (Gitea `NewLineNum`).
-- `event: "COMMENT"` neither approves nor blocks; `commit_id` pins the reviewed commit.
-- **Single line only:** 1.21 has no range, so a suggestion replaces one line. Put
-  multi-line fixes in the summary or split them into single-line suggestions.
-- The response returns created comment `id`s — keep them to resolve threads later.
-
-## Replying to a thread
-
-No reply endpoint in 1.21: post a COMMENT review with one comment at the thread's **same
-`path` + `new_position`** (no `body` needed at review level) — Gitea groups it into the
-thread. If that line no longer exists at head, use a PR-level `tea comment` quoting the
-thread.
+Read `references/reviews.md` before posting a review with inline suggestions or replying in a
+thread: replies need the user's browser session, not the API.
 
 ## Actions
 
