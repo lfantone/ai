@@ -920,6 +920,31 @@ test("catalog text stays within its size budgets", () => {
   );
 });
 
+test("forge skills show a runnable reply in a review thread, and Gitea's keeps the session cookie out of sight", () => {
+  // Arrange
+  const section = (file, heading) => {
+    const text = read(file);
+    const start = text.indexOf(heading);
+    return start < 0 ? "" : text.slice(start, text.indexOf("\n## ", start + 1));
+  };
+
+  // Act
+  const pointer = read("skills/tea-cli/SKILL.md");
+  const tea = section("skills/tea-cli/references/reviews.md", "## Replying to a thread");
+  const gh = read("skills/gh-cli/SKILL.md");
+
+  // Assert
+  assert.match(pointer, /Read `references\/reviews\.md` before[\s\S]*replying/);
+  assert.match(tea, /"\$H\/reviews\/comments"/);
+  assert.match(tea, /-d reply=<review id> -d single_review=true/);
+  assert.match(tea, /csrfToken/);
+  assert.match(tea, /Never take it in chat, print it, or put it on a command line/);
+  assert.match(tea, /curl -sK-/);
+  assert.doesNotMatch(tea, /-b |--cookie /);
+  assert.match(tea, /outdated thread[\s\S]*`tea comment`/);
+  assert.match(gh, /reply in a thread/);
+});
+
 test("commands reference only shipped agents and every agent has a caller", () => {
   // Arrange
   const agents = agentFiles().map(
